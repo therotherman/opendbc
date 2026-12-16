@@ -301,6 +301,72 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     self.assertTrue(self.safety.get_controls_allowed())
     self.assertTrue(self._tx(self._angle_cmd_msg(0, state=False)))
 
+  def _stalk_msg(self, stalk):
+    return self.packer.make_can_msg_safety("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": stalk})
+
+  def test_hw1_driver_selection(self):
+    # Regular single pull: factory only after the window, comma never engages
+    self._reset_hw1()
+    self.safety.set_timer(0)
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.safety.set_timer(1_500_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+
+    # Double down (first may engage TACC), then comma latches at the window
+    self._reset_hw1()
+    self.safety.set_timer(0)
+    self.assertTrue(self._rx(self._stalk_msg(32)))
+    self.assertTrue(self._rx(self._stalk_msg(0)))
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.safety.set_timer(300_000)
+    self.assertTrue(self._rx(self._stalk_msg(32)))
+    self.assertTrue(self._rx(self._stalk_msg(0)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, state=False, increment_timer=False)))
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))  # stock TACC meanwhile
+    self.safety.set_timer(1_400_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+    self.safety.set_timer(1_500_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+
+    # Late factory command: no handoff, neither steers until cruise off
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=True, increment_timer=False, bus=2)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+
+    # Cancel, then double pull: factory latches, stock forwarded, openpilot sends nothing
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+    self.safety.set_timer(2_000_000)
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.safety.set_timer(2_300_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=True, increment_timer=False, bus=2)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, state=False, increment_timer=False)))
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+    # Factory stays latched past the window and while cruise remains on
+    self.safety.set_timer(9_000_000)
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertFalse(self.safety.get_controls_allowed())
+    # Brake/cancel (cruise off) is the only way out; next single pull can choose comma again
+    self.assertTrue(self._rx(self._user_brake_msg(True)))
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
     pass

@@ -210,4 +210,10 @@ DBC = CAR.create_dbc_map()
 
 STEER_THRESHOLD = 1
 
+# HW1 driver selection windows at the 100 Hz control loop. Must match the
+# TESLA_HW1_*_WINDOW_US values in opendbc/safety/modes/tesla_legacy.h
+HW1_DECISION_WINDOW_FRAMES = 150    # 1.5 s after cruise engages, neither system steers
+HW1_DOUBLE_DOWN_WINDOW_FRAMES = 100  # two stalk-down presses within 1 s
+HW1_ARM_WINDOW_FRAMES = 1000         # double down that did not engage cruise arms for 10 s
+
 LEGACY_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_S_HW3, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2)

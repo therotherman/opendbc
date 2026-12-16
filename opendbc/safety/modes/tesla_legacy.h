@@ -7,9 +7,61 @@
 // which runs this mode with the external panda flag.
 // The stock AEB and LKAS state is shared with the tesla mode, see SafetyState.
 
+// HW1 driver selection. Regular commands stay factory: single pull is stock TACC, double
+// pull is stock Autosteer. Comma is chosen only by pressing the cruise stalk DOWN twice
+// (STW_ACTN_RQ 0x045, SpdCtrlLvr_Stat DN_1ST/DN_2ND) starting from disengaged. Period
+// manuals say up/down can itself set/engage cruise, so the first down may engage TACC and
+// the second land in the decision window; if down does not engage on a given firmware, the
+// double down instead arms comma briefly and a single pull completes it. For a bounded
+// window after cruise engages neither system may steer through panda: camera ANGLE_CONTROL
+// (1) latches factory at once, expiry latches comma only if armed, otherwise factory.
+// The latch lasts until cruise disengages. Python mirrors this in carstate.py.
+// Stalk values/timing are DBC + manual evidence, not yet capture-proven on a 2014 car.
+#define TESLA_HW1_MODE_OFF 0U
+#define TESLA_HW1_MODE_PENDING 1U
+#define TESLA_HW1_MODE_COMMA 2U
+#define TESLA_HW1_MODE_FACTORY 3U
+#define TESLA_HW1_MODE_BLOCKED 4U  // late/ambiguous factory command: neither steers until cruise off
+#define TESLA_HW1_DECISION_WINDOW_US 1500000U
+#define TESLA_HW1_DOUBLE_DOWN_WINDOW_US 1000000U
+#define TESLA_HW1_ARM_WINDOW_US 10000000U
+
 static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   const bool external_panda = safety_setup.tesla_legacy_external_panda;
   const uint32_t chassis_bus = safety_setup.tesla_legacy_chassis_bus;
+
+  if ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) && safety.tesla_hw1_armed &&
+      (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_arm_ts) >= TESLA_HW1_ARM_WINDOW_US)) {
+    safety.tesla_hw1_armed = false;
+  }
+  if ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) &&
+      (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_cruise_start_ts) >= TESLA_HW1_DECISION_WINDOW_US)) {
+    safety.tesla_hw1_driver_mode = safety.tesla_hw1_armed ? TESLA_HW1_MODE_COMMA : TESLA_HW1_MODE_FACTORY;
+    safety.tesla_hw1_armed = false;
+    if (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY) {
+      exit_controls();
+    }
+  }
+
+  // Cruise stalk (STW_ACTN_RQ, car side). Down edges only count starting from disengaged
+  // or in the decision window, so speed adjustments while driving never re-arm anything.
+  if (safety_setup.tesla_legacy_hw1 && msg_matches(msg, 0x045U, 0U)) {
+    const uint8_t stalk = msg->data[0] & 0x3FU;  // SpdCtrlLvr_Stat
+    const bool down_now = (stalk == 32U) || (stalk == 8U);  // DN_1ST, DN_2ND
+    if (down_now && !safety.tesla_hw1_down_prev && !safety.tesla_autopark &&
+        ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING))) {
+      if (safety.tesla_hw1_down_seen &&
+          (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_last_down_ts) <= TESLA_HW1_DOUBLE_DOWN_WINDOW_US)) {
+        safety.tesla_hw1_armed = true;
+        safety.tesla_hw1_arm_ts = safety_ts;
+        safety.tesla_hw1_down_seen = false;
+      } else {
+        safety.tesla_hw1_down_seen = true;
+        safety.tesla_hw1_last_down_ts = safety_ts;
+      }
+    }
+    safety.tesla_hw1_down_prev = down_now;
+  }
 
   // Steering angle: (0.1 * val) - 819.2 in deg.
   if (!external_panda && msg_matches(msg, 0x370U, 0U)) {
@@ -57,6 +109,16 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
                           (cruise_state == 7U);    // PRE_CANCEL
     safety.vehicle_moving = cruise_state != 3U;  // STANDSTILL
     cruise_engaged = cruise_engaged && !safety.tesla_autopark;
+    if (safety_setup.tesla_legacy_hw1) {
+      if (!cruise_engaged && (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_OFF)) {
+        safety.tesla_hw1_driver_mode = TESLA_HW1_MODE_OFF;
+        safety.tesla_hw1_armed = false;
+        safety.tesla_hw1_down_seen = false;
+      } else if (cruise_engaged && (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF)) {
+        safety.tesla_hw1_driver_mode = TESLA_HW1_MODE_PENDING;
+        safety.tesla_hw1_cruise_start_ts = safety_ts;
+      }
+    }
     pcm_cruise_check(cruise_engaged);
   }
 
@@ -84,6 +146,20 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
 
     // Only consider rising edges while controls are not allowed
     tesla_latch_rising_edge(stock_lkas_now, &safety.tesla_stock_lkas_prev, &safety.tesla_stock_lkas, safety.controls_allowed);
+
+    // Factory Autosteer wins the decision window. A type 1 only after comma latched is
+    // ambiguous (slow double pull or late camera): never hand off mid-engagement and never
+    // keep steering against the driver's command - neither system steers until cruise off.
+    if (safety_setup.tesla_legacy_hw1 && (steering_control_type == 1U) && !safety.tesla_autopark &&
+        (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING)) {
+      safety.tesla_hw1_driver_mode = TESLA_HW1_MODE_FACTORY;
+      safety.tesla_hw1_armed = false;
+      exit_controls();
+    } else if (safety_setup.tesla_legacy_hw1 && (steering_control_type == 1U) && !safety.tesla_autopark &&
+               (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_COMMA)) {
+      safety.tesla_hw1_driver_mode = TESLA_HW1_MODE_BLOCKED;
+      exit_controls();
+    }
   }
 }
 
@@ -116,6 +192,16 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     violation = true;
   }
 
+  // Factory mode is completely passive; in the decision window only an inactive
+  // steering frame may pass, never an angle command or DAS_control
+  if (safety_setup.tesla_legacy_hw1 && (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY)) {
+    violation = true;
+  }
+  if (safety_setup.tesla_legacy_hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_BLOCKED)) &&
+      (msg->addr == safety_setup.tesla_legacy_das_control_msg)) {
+    violation = true;
+  }
+
   // Steering control: (0.1 * val) - 1638.35 in deg.
   if (!external_panda && (msg->addr == 0x488U)) {
     // We use 1/10 deg as a unit here
@@ -135,6 +221,9 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
 
     if (safety.tesla_stock_lkas) {
       // Don't allow any steering commands when stock LKAS is active
+      violation = true;
+    }
+    if (safety_setup.tesla_legacy_hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_BLOCKED)) && steer_control_enabled) {
       violation = true;
     }
   }
@@ -213,8 +302,9 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
       block_msg = true;
     }
 
-    // DAS_steeringControl
-    if (!external_panda && (addr == 0x488) && !safety.tesla_stock_lkas) {
+    // DAS_steeringControl: forwarded only for stock LKAS or a latched factory engagement
+    if (!external_panda && (addr == 0x488) && !safety.tesla_stock_lkas &&
+        !(hw1 && (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY))) {
       block_msg = true;
     }
 
@@ -222,7 +312,10 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
     // stock TACC keeps working under openpilot steering, like modern Tesla. openpilot may
     // still inject a cancel (the car port only sends one when cruise must be cancelled, with
     // the stock counter + 1 so the DI takes it over the forwarded frame). Stock AEB always wins.
-    if ((external_panda || (hw1 && safety_setup.tesla_legacy_longitudinal)) &&
+    if ((external_panda || (hw1 && safety_setup.tesla_legacy_longitudinal &&
+                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_PENDING) &&
+                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_FACTORY) &&
+                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_BLOCKED))) &&
         (addr == (int)safety_setup.tesla_legacy_das_control_msg) && !safety.tesla_stock_aeb) {
       block_msg = true;
     }
@@ -256,6 +349,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
   // Assume Autopark on HW1 startup until the camera's DAS_control (25 Hz) says otherwise,
   // so starting up during Autopark doesn't fault it. Like modern Tesla.
   safety.tesla_autopark = hw1;
+  safety.tesla_hw1_driver_mode = TESLA_HW1_MODE_OFF;
   safety_setup.tesla_legacy_chassis_bus = 0U;
   safety_setup.tesla_legacy_di_torque1_msg = 0x106U;
   safety_setup.tesla_legacy_das_control_msg = external_panda ? 0x2bfU : 0x2b9U;
@@ -307,6 +401,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
       {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
       {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
       {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
+      {.msg = {{0x045, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // STW_ACTN_RQ (rate unproven)
     };
     safety_setup.tesla_legacy_di_torque1_msg = 0x108U;
     if (safety_setup.tesla_legacy_longitudinal) {

@@ -47,6 +47,14 @@ class CarController(CarControllerBase):
     # When enabling in a tight curve, we wait until user reduces steering force to start steering.
     # Canceling is done on rising edge and is handled generically with CC.cruiseControl.cancel
     lat_active = CC.latActive and CS.hands_on_level < 3
+    hw1_mode = getattr(CS, "hw1_driver_mode", "off")
+    if hw1_mode == "factory":
+      # Tesla is driving: send nothing at all. Panda blocks it anyway; this keeps the
+      # bus exactly stock and avoids blocked-TX noise.
+      self.frame += 1
+      return actuators, []
+    if hw1_mode in ("pending", "blocked"):
+      lat_active = False  # decision window: inactive steering frame only, no DAS_control
 
     if self.frame % 2 == 0:
       # Angular rate limit based on speed
@@ -63,7 +71,7 @@ class CarController(CarControllerBase):
       can_sends.append(self.tesla_can.create_steering_allowed(cntr))
 
     # Longitudinal control
-    if self.CP.openpilotLongitudinalControl:
+    if self.CP.openpilotLongitudinalControl and hw1_mode not in ("pending", "blocked"):
       if self.frame % 4 == 0:
         state = 13 if CC.cruiseControl.cancel else 4  # 4=ACC_ON, 13=ACC_CANCEL_GENERIC_SILENT
         accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -72,7 +80,7 @@ class CarController(CarControllerBase):
 
     else:
       # Increment counter so cancel is prioritized even without openpilot longitudinal
-      if CC.cruiseControl.cancel:
+      if CC.cruiseControl.cancel and hw1_mode not in ("pending", "blocked"):
         cntr = (CS.das_control["DAS_controlCounter"] + 1) % 8
         can_sends.append(self.tesla_can.create_longitudinal_command(13, 0, cntr, CS.out.vEgo, False, CS.out.gasPressed))
 

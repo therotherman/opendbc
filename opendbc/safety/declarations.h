@@ -337,6 +337,13 @@ typedef struct {
   // Only Summon is currently supported due to Autopark not setting Autopark state properly
   bool tesla_autopark;
   bool tesla_autopark_prev;
+  uint8_t tesla_hw1_driver_mode;  // see tesla_legacy.h: off/pending/comma/factory
+  uint32_t tesla_hw1_cruise_start_ts;
+  uint32_t tesla_hw1_last_down_ts;
+  uint32_t tesla_hw1_arm_ts;
+  bool tesla_hw1_down_prev;
+  bool tesla_hw1_down_seen;
+  bool tesla_hw1_armed;
 
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;

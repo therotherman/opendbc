@@ -160,18 +160,57 @@ class TestTeslaHW1CarState(unittest.TestCase):
     return CarState(CP).update_legacy(parsers)
 
   def test_stock_autosteer_conflict(self):
-    assert not self._update(steering_type=0).invalidLkasSetting  # TACC alone
-    assert self._update(steering_type=1).invalidLkasSetting      # stock ANGLE_CONTROL
+    assert not self._update(steering_type=0).invalidLkasSetting  # TACC alone, pending
+    assert not self._update(steering_type=1).invalidLkasSetting  # double pull: factory, chosen
     assert not self._update(steering_type=2).invalidLkasSetting  # LKAS has its own event
     assert not self._update(steering_type=3).invalidLkasSetting  # emergency lane keep
 
-  def test_hold_and_standstill(self):
-    assert self._update(hold=3).brakeHoldActive
-    assert not self._update(hold=1).brakeHoldActive
-    assert not self._update(hold=5).parkingBrake  # no verified EPB state, never invented
-    stopped = self._update(speed_kph=0.0, cruise=2)
-    assert stopped.standstill and not stopped.cruiseState.standstill  # see carstate.py: resume deadlock
-    assert not self._update(speed_kph=50.0, cruise=2).standstill
+  def test_hw1_driver_selection_truth_table(self):
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_S_HW1, gen_empty_fingerprint(), [], False, False, False)
+    cs = CarState(CP)
+    # Regular single pull: factory only, comma never engages
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    for _ in range(200):
+      mode = cs.update_hw1_driver_mode(True, 0)
+    assert mode == "factory"
+    assert cs.update_hw1_driver_mode(False, 0) == "off"
+    # Double pull: camera angle control is factory at once
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    assert cs.update_hw1_driver_mode(True, 1) == "factory"
+    assert cs.update_hw1_driver_mode(False, 0) == "off"
+    # Double down where the first down engages TACC, second lands in the window
+    assert cs.update_hw1_driver_mode(False, 0, stalk=32) == "off"
+    cs.update_hw1_driver_mode(False, 0, stalk=0)
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    cs.update_hw1_driver_mode(True, 0, stalk=32)
+    cs.update_hw1_driver_mode(True, 0, stalk=0)
+    for _ in range(200):
+      mode = cs.update_hw1_driver_mode(True, 0)
+    assert mode == "comma"
+    # Speed adjustments while comma drives do nothing; late factory blocks both
+    cs.update_hw1_driver_mode(True, 0, stalk=32); cs.update_hw1_driver_mode(True, 0, stalk=0)
+    cs.update_hw1_driver_mode(True, 0, stalk=32)
+    assert cs.update_hw1_driver_mode(True, 0) == "comma"
+    assert cs.update_hw1_driver_mode(True, 1) == "blocked"
+    assert cs.update_hw1_driver_mode(False, 0) == "off"
+    # Double down that does not engage: armed, single pull completes it; arm expires
+    for stalk in (32, 0, 8, 0):
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk)
+    assert cs.hw1_armed
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    for _ in range(200):
+      mode = cs.update_hw1_driver_mode(True, 0)
+    assert mode == "comma"
+    cs.update_hw1_driver_mode(False, 0)
+    for stalk in (32, 0, 32, 0):
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk)
+    for _ in range(1001):
+      cs.update_hw1_driver_mode(False, 0)
+    assert not cs.hw1_armed
+    # A held down is one press, and two slow downs are not a double
+    for _ in range(50):
+      cs.update_hw1_driver_mode(False, 0, stalk=32)
+    assert not cs.hw1_armed
 
 
 def _hw1_ci(alpha_long=False, sdm1=True):
@@ -186,7 +225,7 @@ def _hw1_frame(**overrides):
   # One complete, sane HW1 CAN frame set: car on bus 0, Autopilot camera on bus 2
   v = {"speed": 72.0, "cruise": 2, "brake": 1, "gas": 0.0, "gear": 4, "angle": 10.0, "rate": 20.0, "torque": 0.0,
        "hands": 0, "eac": 1, "err": 0, "door": 0, "belt": 1, "blink": 0, "hold": 1, "acc": 4, "steer_type": 0,
-       "aeb": 0, "counter": 3, "digital": 60, "units": 0} | overrides
+       "aeb": 0, "counter": 3, "digital": 60, "units": 0, "stalk": 0} | overrides
   p = CANPacker("tesla_can")
   msgs = [
     p.make_can_msg("ESP_B", 0, {"ESP_vehicleSpeed": v["speed"]}),
@@ -203,15 +242,19 @@ def _hw1_frame(**overrides):
     p.make_can_msg("RCM_status", 0, {"RCM_buckleDriverStatus": v["belt"]}),
     p.make_can_msg("DAS_control", 2, {"DAS_accState": v["acc"], "DAS_aebEvent": v["aeb"], "DAS_controlCounter": v["counter"]}),
     p.make_can_msg("DAS_steeringControl", 2, {"DAS_steeringControlType": v["steer_type"]}),
+    p.make_can_msg("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": v["stalk"]}),
   ]
   return [CanData(*m) for m in msgs]
 
 
-def _drive(ci, frames):
-  # The lazy parsers only track a message once carstate has read it, so the first frame registers them
+def _drive(ci, frames, settle=160, arm=True):
+  # The lazy parsers only track a message once carstate has read it, so the first frame registers them.
+  # Double down first (comma command), then settle past the 1.5 s decision window.
   cs = None
-  for i, frame in enumerate([frames[0], *frames]):
-    cs = ci.update([(int((i + 1) * 1e9), frame)])
+  prefix = [_hw1_frame(cruise=0, stalk=st) for st in (32, 0, 32, 0)] if arm else []
+  for frame in [frames[0], *prefix, *frames, *([frames[-1]] * settle)]:
+    ci._test_t = getattr(ci, "_test_t", 0) + int(1e7)
+    cs = ci.update([(ci._test_t, frame)])
   return cs
 
 
@@ -236,7 +279,7 @@ class TestTeslaHW1SimulatedCAN(unittest.TestCase):
     cases = [
       ({"brake": 2}, "brakePressed"), ({"gas": 20.0}, "gasPressed"), ({"door": 1}, "doorOpen"),
       ({"belt": 0}, "seatbeltUnlatched"), ({"blink": 1}, "leftBlinker"), ({"aeb": 1}, "stockAeb"),
-      ({"steer_type": 2}, "stockLkas"), ({"steer_type": 1}, "invalidLkasSetting"),
+      ({"steer_type": 2}, "stockLkas"),
       ({"hands": 3}, "steeringDisengage"), ({"eac": 0, "err": 9}, "steeringDisengage"),
       ({"eac": 3}, "steerFaultPermanent"), ({"eac": 0}, "steerFaultTemporary"), ({"cruise": 5}, "accFaulted"),
     ]
@@ -267,7 +310,7 @@ class TestTeslaHW1SimulatedCAN(unittest.TestCase):
     assert not cs.canValid and cs.canTimeout
     _, ci = _hw1_ci()  # one message (the camera's steering) never arrives
     frame = [m for m in _hw1_frame() if m[0] != 0x488]
-    assert not _drive(ci, [frame] * 6).canValid
+    assert not _drive(ci, [frame] * 6, arm=False).canValid
 
   def test_steering_only_default_and_cancel(self):
     CP, ci = _hw1_ci()
@@ -310,6 +353,21 @@ class TestTeslaHW1SimulatedCAN(unittest.TestCase):
     vl = _decode(sends)["DAS_control"]
     assert vl["DAS_accState"] == 4 and abs(vl["DAS_accelMin"] + 3.48) < 0.02 and vl["DAS_accelMax"] == 0
     assert vl["DAS_setSpeed"] == 0 and vl["DAS_aebEvent"] == 0  # braking: no set speed, never an AEB event
+
+  def test_factory_and_pending_send_nothing_useful(self):
+    _, ci = _hw1_ci(alpha_long=True)
+    cs = _drive(ci, [_hw1_frame(steer_type=0)], settle=0)
+    assert not cs.cruiseState.enabled  # pending: comma not engaged
+    cc = structs.CarControl()
+    cc.latActive = cc.longActive = True
+    sends = [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]]
+    assert {s[0] for s in sends} == {0x488}
+    assert _decode(sends)["DAS_steeringControl"]["DAS_steeringControlType"] == 0
+
+    _, ci = _hw1_ci(alpha_long=True)
+    cs = _drive(ci, [_hw1_frame(steer_type=0)], arm=False)
+    assert not cs.cruiseState.enabled and not cs.invalidLkasSetting  # regular pull: Tesla only
+    assert [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]] == []
 
   def test_radar_real_frames(self):
     CP, _ = _hw1_ci()

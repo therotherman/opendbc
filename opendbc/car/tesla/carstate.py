@@ -3,7 +3,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
+from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, HW1_DECISION_WINDOW_FRAMES, HW1_DOUBLE_DOWN_WINDOW_FRAMES, HW1_ARM_WINDOW_FRAMES, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -38,6 +38,13 @@ class CarState(CarStateBase):
     self.cruise_enabled_prev = False
 
     self.hands_on_level = 0
+    self.hw1_driver_mode = "off"  # off/pending/comma/factory, see tesla_legacy.h
+    self.hw1_pending_frames = 0
+    self.hw1_frame = 0
+    self.hw1_last_down_frame = None
+    self.hw1_arm_frame = None
+    self.hw1_down_prev = False
+    self.hw1_armed = False
     self.das_control = None
 
   def update_autopark_state(self, autopark_now: bool, cruise_enabled: bool):
@@ -47,6 +54,44 @@ class CarState(CarStateBase):
       self.autopark = False
     self.autopark_prev = autopark_now
     self.cruise_enabled_prev = cruise_enabled
+
+  def update_hw1_driver_mode(self, cruise_enabled: bool, steering_type: int, stalk: int = 0):
+    # Regular commands stay factory: single pull stock TACC, double pull stock Autosteer.
+    # Comma only from pressing the cruise stalk DOWN twice starting disengaged
+    # (SpdCtrlLvr_Stat DN_1ST=32/DN_2ND=8). Manuals say up/down can itself engage cruise,
+    # so the first down may engage TACC and the second land in the window; if down does
+    # not engage, the double down arms comma for 10 s and a single pull completes it.
+    # Camera ANGLE_CONTROL (1) in the window is factory at once. Panda mirrors this and
+    # is the authority. Stalk values are DBC/manual evidence, not yet capture-proven.
+    self.hw1_frame += 1
+    if self.hw1_driver_mode == "off" and self.hw1_armed and self.hw1_frame - self.hw1_arm_frame >= HW1_ARM_WINDOW_FRAMES:
+      self.hw1_armed = False
+    if not cruise_enabled and self.hw1_driver_mode != "off":
+      self.hw1_driver_mode, self.hw1_armed, self.hw1_last_down_frame = "off", False, None
+    down_now = stalk in (32, 8)
+    if down_now and not self.hw1_down_prev and self.hw1_driver_mode in ("off", "pending"):
+      if self.hw1_last_down_frame is not None and self.hw1_frame - self.hw1_last_down_frame <= HW1_DOUBLE_DOWN_WINDOW_FRAMES:
+        self.hw1_armed, self.hw1_arm_frame, self.hw1_last_down_frame = True, self.hw1_frame, None
+      else:
+        self.hw1_last_down_frame = self.hw1_frame
+    self.hw1_down_prev = down_now
+
+    if not cruise_enabled:
+      pass
+    elif self.hw1_driver_mode == "off":
+      self.hw1_driver_mode, self.hw1_pending_frames = "pending", 0
+      if steering_type == 1:
+        self.hw1_driver_mode, self.hw1_armed = "factory", False
+    elif self.hw1_driver_mode == "pending":
+      if steering_type == 1:
+        self.hw1_driver_mode, self.hw1_armed = "factory", False
+      else:
+        self.hw1_pending_frames += 1
+        if self.hw1_pending_frames >= HW1_DECISION_WINDOW_FRAMES:
+          self.hw1_driver_mode, self.hw1_armed = ("comma" if self.hw1_armed else "factory"), False
+    elif self.hw1_driver_mode == "comma" and steering_type == 1:
+      self.hw1_driver_mode = "blocked"  # late/ambiguous: neither steers until cruise off
+    return self.hw1_driver_mode
 
   def update(self, can_parsers) -> structs.CarState:
     if self.CP.carFingerprint in LEGACY_CARS:
@@ -192,13 +237,20 @@ class CarState(CarStateBase):
       acc_state = self.can_defines["DAS_control"]["DAS_accState"].get(int(cp_ap_pt.vl["DAS_control"]["DAS_accState"]), None)
       self.update_autopark_state(acc_state in ("APC_BACKWARD", "APC_FORWARD", "APC_COMPLETE", "APC_SELFPARK_START"), cruise_enabled)
 
-    # Match panda safety cruise engaged logic
-    ret.cruiseState.enabled = cruise_enabled and not self.autopark
+    # Match panda safety cruise engaged logic. On HW1 openpilot only sees cruise enabled
+    # once comma has latched: pending and factory keep it completely disengaged.
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      self.update_hw1_driver_mode(cruise_enabled and not self.autopark,
+                                  int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"]),
+                                  int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]))
+      ret.cruiseState.enabled = self.hw1_driver_mode == "comma"
+    else:
+      ret.cruiseState.enabled = cruise_enabled and not self.autopark
     if speed_units == "KPH":
       ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS, 1e-3)
     elif speed_units == "MPH":
       ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.MPH_TO_MS, 1e-3)
-    ret.cruiseState.available = cruise_state == "STANDBY" or ret.cruiseState.enabled
+    ret.cruiseState.available = cruise_state == "STANDBY" or cruise_enabled
     # cruiseState.standstill stays False on purpose, HW1 included. Setting it from DI STANDSTILL
     # would pin longcontrol in its stopping state until the DI leaves standstill by itself, and
     # Tesla has neither a resume message in this port nor a resumeRequired event upstream, so it
@@ -242,17 +294,13 @@ class CarState(CarStateBase):
     # LKAS
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
 
-    # Stock Autosteer conflict, HW1 only. The stock DAS_steeringControl on bus 2 is already
-    # parsed for LKAS, and ANGLE_CONTROL (1) is the stock system actively commanding an angle:
-    # TACC alone sends NONE (0), LKAS is 2 and emergency lane keep is 3, so 1 means Autosteer
-    # (or self-park) was engaged, typically a double pull. Panda blocks its forwarding either
-    # way, so there is never dual steering; invalidLkasSetting makes it no-entry plus a
-    # permanent "Switch to Traffic-Aware Cruise Control to engage" alert upstream. It does not
-    # disable an already-engaged openpilot if Autosteer appears after the cruise rising edge.
+    # A factory angle command appearing only after comma latched does not switch systems
+    # mid-engagement: both stop steering, and this warns the driver to
+    # cancel first, then double pull. In pending/factory it is the chosen system, no alert.
     # 0x399 AutopilotStatus is deliberately not parsed: unvalidated on a 2014 car, and lazily
     # adding a message that may be absent would fail canValid.
     if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
-      ret.invalidLkasSetting = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 1
+      ret.invalidLkasSetting = self.hw1_driver_mode == "blocked" and cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 1
 
     # Buttons # ToDo: add Gap adjust button
 
