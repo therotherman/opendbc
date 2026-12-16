@@ -1,6 +1,7 @@
 import copy
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, HW1_DECISION_WINDOW_FRAMES, HW1_DOUBLE_DOWN_WINDOW_FRAMES, HW1_ARM_WINDOW_FRAMES, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
@@ -45,6 +46,7 @@ class CarState(CarStateBase):
     self.hw1_arm_frame = None
     self.hw1_down_prev = False
     self.hw1_armed = False
+    self.hw1_eac_log_prev: tuple[int, int] | None = None  # diagnostic logging only, never control
     self.das_control = None
 
   def update_autopark_state(self, autopark_now: bool, cruise_enabled: bool):
@@ -55,7 +57,7 @@ class CarState(CarStateBase):
     self.autopark_prev = autopark_now
     self.cruise_enabled_prev = cruise_enabled
 
-  def update_hw1_driver_mode(self, cruise_enabled: bool, steering_type: int, stalk: int = 0):
+  def update_hw1_driver_mode(self, cruise_enabled: bool, steering_type: int, stalk: int = 0, autopark: bool = False):
     # Regular commands stay factory: single pull stock TACC, double pull stock Autosteer.
     # Comma only from pressing the cruise stalk DOWN twice starting disengaged
     # (SpdCtrlLvr_Stat DN_1ST=32/DN_2ND=8). Manuals say up/down can itself engage cruise,
@@ -63,13 +65,17 @@ class CarState(CarStateBase):
     # not engage, the double down arms comma for 10 s and a single pull completes it.
     # Camera ANGLE_CONTROL (1) in the window is factory at once. Panda mirrors this and
     # is the authority. Stalk values are DBC/manual evidence, not yet capture-proven.
+    mode_prev, armed_prev = self.hw1_driver_mode, self.hw1_armed
     self.hw1_frame += 1
     if self.hw1_driver_mode == "off" and self.hw1_armed and self.hw1_frame - self.hw1_arm_frame >= HW1_ARM_WINDOW_FRAMES:
       self.hw1_armed = False
     if not cruise_enabled and self.hw1_driver_mode != "off":
       self.hw1_driver_mode, self.hw1_armed, self.hw1_last_down_frame = "off", False, None
     down_now = stalk in (32, 8)
-    if down_now and not self.hw1_down_prev and self.hw1_driver_mode in ("off", "pending"):
+    # Panda ignores down edges during Autopark (tesla_legacy.h) but still updates its
+    # down-prev below, and does not clear a pre-existing arm. Mirror that exactly:
+    # counting them here armed Python alone, then panda latched factory on cruise.
+    if down_now and not self.hw1_down_prev and not autopark and self.hw1_driver_mode in ("off", "pending"):
       if self.hw1_last_down_frame is not None and self.hw1_frame - self.hw1_last_down_frame <= HW1_DOUBLE_DOWN_WINDOW_FRAMES:
         self.hw1_armed, self.hw1_arm_frame, self.hw1_last_down_frame = True, self.hw1_frame, None
       else:
@@ -91,6 +97,8 @@ class CarState(CarStateBase):
           self.hw1_driver_mode, self.hw1_armed = ("comma" if self.hw1_armed else "factory"), False
     elif self.hw1_driver_mode == "comma" and steering_type == 1:
       self.hw1_driver_mode = "blocked"  # late/ambiguous: neither steers until cruise off
+    if (self.hw1_driver_mode, self.hw1_armed) != (mode_prev, armed_prev):  # edges only, diagnostic
+      carlog.warning(f"tesla hw1 driver mode {mode_prev} -> {self.hw1_driver_mode} (armed {armed_prev} -> {self.hw1_armed})")
     return self.hw1_driver_mode
 
   def update(self, can_parsers) -> structs.CarState:
@@ -223,6 +231,12 @@ class CarState(CarStateBase):
     eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
                                                          eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      # Edges only (raw values keep unnamed/SNA codes visible); fault handling unchanged
+      eac_now = (int(epas_status["EPAS_eacStatus"]), int(epas_status["EPAS_eacErrorCode"]))
+      if eac_now != self.hw1_eac_log_prev:
+        carlog.warning(f"tesla hw1 eac status {eac_status} ({eac_now[0]}), error {eac_error_code} ({eac_now[1]})")
+        self.hw1_eac_log_prev = eac_now
 
     # Cruise state
     cruise_state = self.can_defines["DI_state"]["DI_cruiseState"].get(int(cp_chassis.vl["DI_state"]["DI_cruiseState"]), None)
@@ -242,7 +256,7 @@ class CarState(CarStateBase):
     if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
       self.update_hw1_driver_mode(cruise_enabled and not self.autopark,
                                   int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"]),
-                                  int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]))
+                                  int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"]), autopark=self.autopark)
       ret.cruiseState.enabled = self.hw1_driver_mode == "comma"
     else:
       ret.cruiseState.enabled = cruise_enabled and not self.autopark
@@ -297,10 +311,13 @@ class CarState(CarStateBase):
     # A factory angle command appearing only after comma latched does not switch systems
     # mid-engagement: both stop steering, and this warns the driver to
     # cancel first, then double pull. In pending/factory it is the chosen system, no alert.
+    # Keep it for the whole blocked latch (until cruise off), not only while the camera
+    # still sends type 1: otherwise neither system steers with no explanation on screen.
+    # No opendbc control path reads invalidLkasSetting; openpilot only turns it into an event.
     # 0x399 AutopilotStatus is deliberately not parsed: unvalidated on a 2014 car, and lazily
     # adding a message that may be absent would fail canValid.
     if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
-      ret.invalidLkasSetting = self.hw1_driver_mode == "blocked" and cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 1
+      ret.invalidLkasSetting = self.hw1_driver_mode == "blocked"
 
     # Buttons # ToDo: add Gap adjust button
 

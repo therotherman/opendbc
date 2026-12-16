@@ -143,21 +143,50 @@ class TestBoschRadarStaleness(unittest.TestCase):
     assert ri.update([(11_000_000_000, [])]).errors.canError  # never arrived
     assert ri.update([(11_100_000_000, [])]) is frame  # a real frame recovers it
 
+  def test_radar_diagnostic_logging_edges_only(self):
+    with patch("opendbc.car.tesla.radar_interface.carlog") as log:
+      ri = self._radar()
+      frame = structs.RadarData()
+      self.frames = [frame, frame, None, None, frame]
+      ri.update([(0, [])])  # first frame
+      ri.update([(100_000_000, [])])  # ordinary frame: no log
+      ri.update([(700_000_000, [])])  # stale: canError edge
+      ri.update([(800_000_000, [])])  # still dead: no repeat log
+      ri.update([(900_000_000, [])])  # recovery edge
+      assert log.warning.call_count == 3
+      fake = _FakeParser()
+      ri._update(fake, set())
+      ri._update(fake, set())  # unchanged healthy: no repeat log
+      fake.vl["TeslaRadarSguInfo"]["RADC_SensorDirty"] = 1
+      assert ri._update(fake, set()).errors.radarFault
+      ri._update(fake, set())
+      fake.vl["TeslaRadarSguInfo"]["RADC_SensorDirty"] = 0
+      fake.vl["TeslaRadarSguInfo"]["RADC_HWFail"] = 1
+      assert ri._update(fake, set()).errors.radarFault
+      assert log.warning.call_count == 6  # + initial, dirty, hw-fail transitions only
+
 
 class _FakeParser:
   def __init__(self):
     self.vl = defaultdict(lambda: defaultdict(float))
+    self.can_valid = True
 
 
 class TestTeslaHW1CarState(unittest.TestCase):
-  def _update(self, steering_type=0, hold=1, speed_kph=50.0, cruise=2):
+  def _cs(self):
     CP = CarInterface.get_params(CAR.TESLA_MODEL_S_HW1, gen_empty_fingerprint(), [], False, False, False)
+    return CarState(CP)
+
+  def _parsers(self, steering_type=0, hold=1, speed_kph=50.0, cruise=2):
     parsers = {b: _FakeParser() for b in (Bus.party, Bus.ap_party, Bus.pt, Bus.ap_pt, Bus.chassis)}
     parsers[Bus.ap_party].vl["DAS_steeringControl"]["DAS_steeringControlType"] = steering_type
     parsers[Bus.chassis].vl["DI_state"]["DI_vehicleHoldState"] = hold
     parsers[Bus.chassis].vl["DI_state"]["DI_cruiseState"] = cruise
     parsers[Bus.chassis].vl["ESP_B"]["ESP_vehicleSpeed"] = speed_kph
-    return CarState(CP).update_legacy(parsers)
+    return parsers
+
+  def _update(self, **kwargs):
+    return self._cs().update_legacy(self._parsers(**kwargs))
 
   def test_stock_autosteer_conflict(self):
     assert not self._update(steering_type=0).invalidLkasSetting  # TACC alone, pending
@@ -211,6 +240,80 @@ class TestTeslaHW1CarState(unittest.TestCase):
     for _ in range(50):
       cs.update_hw1_driver_mode(False, 0, stalk=32)
     assert not cs.hw1_armed
+
+  def test_hw1_autopark_down_edges_match_panda(self):
+    # Panda ignores stalk-down edges during Autopark; cruise reads False then (caller masks it)
+    cs = self._cs()
+    for stalk in (32, 0, 32, 0):  # double down during Autopark arms neither side
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk, autopark=True)
+    assert not cs.hw1_armed and cs.hw1_last_down_frame is None
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    for _ in range(200):
+      mode = cs.update_hw1_driver_mode(True, 0)
+    assert mode == "factory"  # factory/no comma, not a Python-vs-panda mismatch
+
+    cs = self._cs()  # one down in Autopark cannot pair with one after it
+    for stalk in (32, 0):
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk, autopark=True)
+    cs.update_hw1_driver_mode(False, 0, stalk=32)
+    assert not cs.hw1_armed
+
+    cs = self._cs()  # stalk held down across Autopark exit: down-prev was updated, no phantom edge
+    for _ in range(10):
+      cs.update_hw1_driver_mode(False, 0, stalk=32, autopark=True)
+    for _ in range(10):
+      cs.update_hw1_driver_mode(False, 0, stalk=32)
+    assert not cs.hw1_armed and cs.hw1_last_down_frame is None
+    cs.update_hw1_driver_mode(False, 0, stalk=0)
+    cs.update_hw1_driver_mode(False, 0, stalk=32)  # first real press only
+    assert not cs.hw1_armed
+
+    cs = self._cs()  # normal double down still works, and Autopark does not clear a pre-existing arm (panda doesn't)
+    for stalk in (32, 0, 32, 0):
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk)
+    assert cs.hw1_armed
+    for _ in range(10):
+      cs.update_hw1_driver_mode(False, 0, autopark=True)
+    assert cs.hw1_armed
+    assert cs.update_hw1_driver_mode(True, 0) == "pending"
+    for _ in range(200):
+      mode = cs.update_hw1_driver_mode(True, 0)
+    assert mode == "comma"
+
+  def test_hw1_blocked_alert_persists_until_cruise_off(self):
+    cs = self._cs()
+    for stalk in (32, 0, 32, 0):
+      cs.update_hw1_driver_mode(False, 0, stalk=stalk)
+    cs.update_hw1_driver_mode(True, 0)
+    for _ in range(200):
+      cs.update_hw1_driver_mode(True, 0)
+    assert cs.update_hw1_driver_mode(True, 1) == "blocked"  # late factory command
+    ret = cs.update_legacy(self._parsers(steering_type=0, cruise=2))  # type 1 gone, latch remains
+    assert ret.invalidLkasSetting and cs.hw1_driver_mode == "blocked" and not ret.cruiseState.enabled
+    ret = cs.update_legacy(self._parsers(steering_type=0, cruise=0))  # cruise off clears both
+    assert not ret.invalidLkasSetting and cs.hw1_driver_mode == "off"
+
+  def test_hw1_diagnostic_logging_edges_only(self):
+    with patch("opendbc.car.tesla.carstate.carlog") as log:
+      cs = self._cs()
+      for _ in range(10):
+        cs.update_hw1_driver_mode(False, 0)
+      assert log.warning.call_count == 0  # never per frame
+      cs.update_hw1_driver_mode(True, 0)  # off -> pending
+      for _ in range(10):
+        cs.update_hw1_driver_mode(True, 0)
+      assert log.warning.call_count == 1
+      parsers = self._parsers(cruise=0)
+      parsers[Bus.chassis].vl["EPAS_sysStatus"]["EPAS_eacStatus"] = 1
+      cs.update_legacy(parsers)  # initial EAC + pending -> off
+      for _ in range(10):
+        cs.update_legacy(parsers)
+      assert log.warning.call_count == 3
+      parsers[Bus.chassis].vl["EPAS_sysStatus"]["EPAS_eacStatus"] = 3
+      parsers[Bus.chassis].vl["EPAS_sysStatus"]["EPAS_eacErrorCode"] = 4
+      assert cs.update_legacy(parsers).steerFaultPermanent  # EAC transition, fault handling unchanged
+      cs.update_legacy(parsers)
+      assert log.warning.call_count == 4
 
 
 def _hw1_ci(alpha_long=False, sdm1=True):

@@ -1,5 +1,6 @@
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.tesla.values import DBC, CAR, CANBUS
 
@@ -66,6 +67,8 @@ class RadarInterface(RadarInterfaceBase):
     self.last_radar_nanos: int | None = None
     self.first_update_nanos: int | None = None
     self.bosch_frame_seen = False
+    self.radar_dead = False  # diagnostic logging only, never control
+    self.radar_fault_log_prev: tuple[bool, bool] | None = None
     self.startup_grace_nanos = BOSCH_HW1_STARTUP_GRACE_NANOS if CP.carFingerprint in HW1_CARS else BOSCH_STARTUP_GRACE_NANOS
 
   def update(self, can_strings):
@@ -79,6 +82,11 @@ class RadarInterface(RadarInterfaceBase):
         self.first_update_nanos = now_nanos
 
       if ret is not None:
+        if not self.bosch_frame_seen:  # edges only, diagnostic
+          carlog.warning("tesla bosch radar: first frame")
+        elif self.radar_dead:
+          carlog.warning("tesla bosch radar: frame received again after canError")
+        self.radar_dead = False
         self.last_radar_data = ret
         self.last_radar_nanos = now_nanos
         self.bosch_frame_seen = True
@@ -93,6 +101,9 @@ class RadarInterface(RadarInterfaceBase):
         return None
 
       # Radar died silently (or never arrived): drop the points and fault, do not republish forever
+      if not self.radar_dead:  # edge only: this path repeats every update while dead
+        carlog.warning(f"tesla bosch radar: canError, {'frame stale' if self.bosch_frame_seen else 'no frame within startup grace'}")
+        self.radar_dead = True
       self.last_radar_data = None
       self.pts.clear()
       ret = structs.RadarData()
@@ -108,6 +119,10 @@ class RadarInterface(RadarInterfaceBase):
 
     if self.bosch_radar:
       radar_status = rcp.vl['TeslaRadarSguInfo']
+      faults = (bool(radar_status['RADC_HWFail']), bool(radar_status['RADC_SensorDirty']))
+      if faults != self.radar_fault_log_prev:  # edges only, diagnostic; fault handling unchanged
+        carlog.warning(f"tesla bosch radar: hw_fail={faults[0]} sensor_dirty={faults[1]}")
+        self.radar_fault_log_prev = faults
       if radar_status['RADC_HWFail'] or radar_status['RADC_SensorDirty']:
         ret.errors.radarFault = True
     else:
