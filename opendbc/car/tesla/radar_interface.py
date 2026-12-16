@@ -69,6 +69,7 @@ class RadarInterface(RadarInterfaceBase):
     self.bosch_frame_seen = False
     self.radar_dead = False  # diagnostic logging only, never control
     self.radar_fault_log_prev: tuple[bool, bool] | None = None
+    self.radar_raw_log_prev: tuple[int, int, bool] | None = None  # diagnostic logging only, never control
     self.startup_grace_nanos = BOSCH_HW1_STARTUP_GRACE_NANOS if CP.carFingerprint in HW1_CARS else BOSCH_STARTUP_GRACE_NANOS
 
   def update(self, can_strings):
@@ -123,6 +124,13 @@ class RadarInterface(RadarInterfaceBase):
       if faults != self.radar_fault_log_prev:  # edges only, diagnostic; fault handling unchanged
         carlog.warning(f"tesla bosch radar: hw_fail={faults[0]} sensor_dirty={faults[1]}")
         self.radar_fault_log_prev = faults
+      # Raw misalignment/SGU values, change-only. The Bosch DBC gives them no scale or
+      # units (unlike the Continental rad), so log them raw and uninterpreted: they are
+      # evidence for a capture, never a fault or control input here.
+      raw = (int(radar_status['RADC_VerticalMisalignment']), int(radar_status['RADC_HorizontMisalignment']), bool(radar_status['RADC_SGUFail']))
+      if raw != self.radar_raw_log_prev:
+        carlog.warning(f"tesla bosch radar: raw vertical_misalignment={raw[0]} horizont_misalignment={raw[1]} sgu_fail={raw[2]} (units unproven)")
+        self.radar_raw_log_prev = raw
       if radar_status['RADC_HWFail'] or radar_status['RADC_SensorDirty']:
         ret.errors.radarFault = True
     else:

@@ -16,6 +16,10 @@
 // window after cruise engages neither system may steer through panda: camera ANGLE_CONTROL
 // (1) latches factory at once, expiry latches comma only if armed, otherwise factory.
 // The latch lasts until cruise disengages. Python mirrors this in carstate.py.
+// OFF is the stock car: with cruise off the camera's steering and DAS_control are
+// forwarded untouched and openpilot may transmit nothing at all, so stock
+// Autopark, emergency lane keep and AEB see exactly the car Tesla built. The
+// EPAS frame-source switch at cruise engagement is still capture-unproven.
 // Stalk values/timing are DBC + manual evidence, not yet capture-proven on a 2014 car.
 #define TESLA_HW1_MODE_OFF 0U
 #define TESLA_HW1_MODE_PENDING 1U
@@ -192,9 +196,11 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     violation = true;
   }
 
-  // Factory mode is completely passive; in the decision window only an inactive
+  // OFF and factory mode are completely passive (every openpilot TX is a violation,
+  // inactive frames and cancels included); in the decision window only an inactive
   // steering frame may pass, never an angle command or DAS_control
-  if (safety_setup.tesla_legacy_hw1 && (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY)) {
+  if (safety_setup.tesla_legacy_hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) ||
+                                        (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY))) {
     violation = true;
   }
   if (safety_setup.tesla_legacy_hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_BLOCKED)) &&
@@ -302,20 +308,25 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
       block_msg = true;
     }
 
-    // DAS_steeringControl: forwarded only for stock LKAS or a latched factory engagement
+    // DAS_steeringControl: on HW1 forwarded in OFF (the stock car, Autopark initiation
+    // and emergency lane keep included) and factory, blocked in pending/comma/blocked.
+    // Stock LKAS is always forwarded; HW2/HW3 keep the old blocking (hw1 is false).
     if (!external_panda && (addr == 0x488) && !safety.tesla_stock_lkas &&
-        !(hw1 && (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY))) {
+        !(hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) ||
+                  (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY)))) {
       block_msg = true;
     }
 
-    // DAS_control: on HW1 without the longitudinal opt-in the stock message is forwarded so
-    // stock TACC keeps working under openpilot steering, like modern Tesla. openpilot may
-    // still inject a cancel (the car port only sends one when cruise must be cancelled, with
-    // the stock counter + 1 so the DI takes it over the forwarded frame). Stock AEB always wins.
+    // DAS_control: on HW1 without the longitudinal opt-in the stock message is always
+    // forwarded, so stock TACC (and stock AEB) keeps working under openpilot steering,
+    // like modern Tesla. openpilot may still inject a cancel in comma mode (the car port
+    // only sends one when cruise must be cancelled, with the stock counter + 1 so the DI
+    // takes it over the forwarded frame). With the opt-in the stock message is replaced
+    // only while comma is latched, and forwarded again once an AEB_ACTIVE frame has been
+    // received: whether that first AEB frame itself is forwarded depends on rx/fwd hook
+    // ordering in panda firmware, which is unproven here, so it may be lost.
     if ((external_panda || (hw1 && safety_setup.tesla_legacy_longitudinal &&
-                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_PENDING) &&
-                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_FACTORY) &&
-                             (safety.tesla_hw1_driver_mode != TESLA_HW1_MODE_BLOCKED))) &&
+                             (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_COMMA))) &&
         (addr == (int)safety_setup.tesla_legacy_das_control_msg) && !safety.tesla_stock_aeb) {
       block_msg = true;
     }

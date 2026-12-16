@@ -143,6 +143,22 @@ class TestBoschRadarStaleness(unittest.TestCase):
     assert ri.update([(11_000_000_000, [])]).errors.canError  # never arrived
     assert ri.update([(11_100_000_000, [])]) is frame  # a real frame recovers it
 
+  def test_grace_and_staleness_boundaries(self):
+    ri = self._radar()
+    frame = structs.RadarData()
+    self.frames = [None, None, None, None, frame]
+    assert ri.update([(0, [])]) is None
+    assert ri.update([(9_999_000_000, [])]) is None  # 9.999 s: still grace
+    assert ri.update([(10_000_000_000, [])]) is None  # exactly 10 s: grace is inclusive
+    assert ri.update([(10_001_000_000, [])]).errors.canError  # 10.001 s: never arrived
+    assert ri.update([(10_100_000_000, [])]) is frame  # recovery
+    ri = self._radar()
+    self.frames = [frame, None, None, frame]
+    assert ri.update([(0, [])]) is frame
+    assert ri.update([(500_000_000, [])]) is frame  # 500 ms: still fresh enough to repeat
+    assert ri.update([(501_000_000, [])]).errors.canError  # 501 ms: stale, points dropped
+    assert ri.update([(600_000_000, [])]) is frame  # recovery after staleness
+
   def test_radar_diagnostic_logging_edges_only(self):
     with patch("opendbc.car.tesla.radar_interface.carlog") as log:
       ri = self._radar()
@@ -163,7 +179,14 @@ class TestBoschRadarStaleness(unittest.TestCase):
       fake.vl["TeslaRadarSguInfo"]["RADC_SensorDirty"] = 0
       fake.vl["TeslaRadarSguInfo"]["RADC_HWFail"] = 1
       assert ri._update(fake, set()).errors.radarFault
-      assert log.warning.call_count == 6  # + initial, dirty, hw-fail transitions only
+      assert log.warning.call_count == 7  # + initial faults, initial raw misalignment, dirty, hw-fail only
+      fake.vl["TeslaRadarSguInfo"]["RADC_HorizontMisalignment"] = 123
+      fake.vl["TeslaRadarSguInfo"]["RADC_SGUFail"] = 1
+      ri._update(fake, set())  # raw change: one diagnostic log
+      ri._update(fake, set())
+      assert log.warning.call_count == 8
+      fake.vl["TeslaRadarSguInfo"]["RADC_HWFail"] = 0
+      assert not ri._update(fake, set()).errors.radarFault  # SGUFail/misalignment are diagnostics, never a fault here
 
 
 class _FakeParser:
@@ -471,6 +494,26 @@ class TestTeslaHW1SimulatedCAN(unittest.TestCase):
     cs = _drive(ci, [_hw1_frame(steer_type=0)], arm=False)
     assert not cs.cruiseState.enabled and not cs.invalidLkasSetting  # regular pull: Tesla only
     assert [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]] == []
+
+  def test_off_and_factory_send_nothing_hw1_only(self):
+    cc = structs.CarControl()
+    cc.latActive = cc.longActive = True
+    cc.cruiseControl.cancel = True  # even a cancel must not break the stock car
+    for alpha_long in (False, True):
+      _, ci = _hw1_ci(alpha_long=alpha_long)
+      _drive(ci, [_hw1_frame(cruise=0)], settle=10, arm=False)
+      assert ci.CS.hw1_driver_mode == "off"
+      assert [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]] == [], alpha_long
+      _, ci = _hw1_ci(alpha_long=alpha_long)
+      _drive(ci, [_hw1_frame(steer_type=0)], arm=False)  # regular pull: factory
+      assert ci.CS.hw1_driver_mode == "factory"
+      assert [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]] == [], alpha_long
+    # HW2/HW3 CarState also carries hw1_driver_mode="off"; it must never silence them
+    for car in (CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW2, CAR.TESLA_MODEL_S_HW3):
+      ci = CarInterface(CarInterface.get_params(car, gen_empty_fingerprint(), [], False, True, False))
+      assert ci.CS.hw1_driver_mode == "off"
+      sends = [s for _ in range(8) for s in ci.apply(cc.as_reader(), int(4e9))[1]]
+      assert sends, car  # their ordinary steering/longitudinal traffic, unchanged
 
   def test_radar_real_frames(self):
     CP, _ = _hw1_ci()

@@ -231,13 +231,6 @@ class CarState(CarStateBase):
     eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
                                                          eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
-    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
-      # Edges only (raw values keep unnamed/SNA codes visible); fault handling unchanged
-      eac_now = (int(epas_status["EPAS_eacStatus"]), int(epas_status["EPAS_eacErrorCode"]))
-      if eac_now != self.hw1_eac_log_prev:
-        carlog.warning(f"tesla hw1 eac status {eac_status} ({eac_now[0]}), error {eac_error_code} ({eac_now[1]})")
-        self.hw1_eac_log_prev = eac_now
-
     # Cruise state
     cruise_state = self.can_defines["DI_state"]["DI_cruiseState"].get(int(cp_chassis.vl["DI_state"]["DI_cruiseState"]), None)
     speed_units = self.can_defines["DI_state"]["DI_speedUnits"].get(int(cp_chassis.vl["DI_state"]["DI_speedUnits"]), None)
@@ -320,6 +313,16 @@ class CarState(CarStateBase):
       ret.invalidLkasSetting = self.hw1_driver_mode == "blocked"
 
     # Buttons # ToDo: add Gap adjust button
+
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      # Edges only, logged last so the context is this frame's (raw values keep
+      # unnamed/SNA codes visible); fault handling above is unchanged
+      eac_now = (int(epas_status["EPAS_eacStatus"]), int(epas_status["EPAS_eacErrorCode"]))
+      if eac_now != self.hw1_eac_log_prev:
+        carlog.warning(f"tesla hw1 eac status {eac_status} ({eac_now[0]}), error {eac_error_code} ({eac_now[1]}), "
+                       f"v_ego_raw={ret.vEgoRaw:.2f} m/s, angle={ret.steeringAngleDeg:.1f} deg, rate={ret.steeringRateDeg:.1f} deg/s, "
+                       f"hands_on={int(self.hands_on_level)}, blinkers={int(ret.leftBlinker)}/{int(ret.rightBlinker)}, mode={self.hw1_driver_mode}")
+        self.hw1_eac_log_prev = eac_now
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])

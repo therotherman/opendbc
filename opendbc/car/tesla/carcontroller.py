@@ -47,10 +47,13 @@ class CarController(CarControllerBase):
     # When enabling in a tight curve, we wait until user reduces steering force to start steering.
     # Canceling is done on rising edge and is handled generically with CC.cruiseControl.cancel
     lat_active = CC.latActive and CS.hands_on_level < 3
-    hw1_mode = getattr(CS, "hw1_driver_mode", "off")
-    if hw1_mode == "factory":
-      # Tesla is driving: send nothing at all. Panda blocks it anyway; this keeps the
-      # bus exactly stock and avoids blocked-TX noise.
+    # HW1 only: HW2/HW3/modern CarState also carries hw1_driver_mode="off", and it must
+    # never silence them. Gate on the fingerprint, not on the attribute existing.
+    hw1_mode = CS.hw1_driver_mode if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1) else None
+    if hw1_mode in ("off", "factory"):
+      # OFF is the stock car and factory is Tesla driving: send nothing at all, not even
+      # an inactive steering frame. Panda blocks every TX anyway; this keeps the bus
+      # exactly stock (Autopark initiation, emergency lane keep, AEB) and avoids noise.
       self.frame += 1
       return actuators, []
     if hw1_mode in ("pending", "blocked"):

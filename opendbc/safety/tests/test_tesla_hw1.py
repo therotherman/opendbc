@@ -15,6 +15,9 @@ MSG_DAS_steeringControl = 0x488
 MSG_DAS_Control_HW1 = 0x2b9
 MSG_DI_torque1 = 0x108  # HW1 uses different message ID
 
+# tesla_legacy.h driver modes
+HW1_OFF, HW1_PENDING, HW1_COMMA, HW1_FACTORY, HW1_BLOCKED = range(5)
+
 
 def round_angle(apply_angle, can_offset=0):
   apply_angle_can = (apply_angle + 1638.35) / 0.1 + can_offset
@@ -65,6 +68,17 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1 | TeslaSafetyFlags.LONG_CONTROL))
     self.safety.init_tests()
+    # OFF is the stock car (no openpilot TX at all), so the generic limit/forwarding
+    # tests exercise the mode openpilot actually drives in. Mode transitions are
+    # covered CAN-driven below; this only places the latch, it relaxes no limit.
+    self._set_hw1_mode(HW1_COMMA)
+
+  def _set_hw1_mode(self, mode):
+    self.safety.safety_a.state.tesla_hw1_driver_mode = mode
+    self.safety.safety_b.state.tesla_hw1_driver_mode = mode
+
+  def _hw1_mode(self):
+    return self.safety.safety_a.state.tesla_hw1_driver_mode
 
   def _angle_cmd_msg(self, angle: float, state: bool | int, increment_timer: bool = True, bus: int = 0):
     values = {"DAS_steeringAngleRequest": angle, "DAS_steeringControlType": state}
@@ -124,6 +138,7 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     return self._long_control_msg(10, accel_limits=(accel, max(accel, 0)))
 
   def test_rx_hook(self):
+    self._reset_hw1()  # OFF: a camera angle frame is stock traffic, not a mode command
     # Legacy models don't have checksums for most messages
     # Test basic message reception
     for msg_type in ("angle", "long", "speed"):
@@ -176,7 +191,7 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
   def test_stock_lkas_passthrough(self):
     # TODO: make these generic passthrough tests
     no_lkas_msg = self._angle_cmd_msg(0, state=False)
-    no_lkas_msg_cam = self._angle_cmd_msg(0, state=True, bus=2)
+    no_lkas_msg_cam = self._angle_cmd_msg(0, state=False, bus=2)  # type 0: type 1 in comma would latch blocked
     lkas_msg_cam = self._angle_cmd_msg(0, state=self.steer_control_types['LANE_KEEP_ASSIST'], bus=2)
 
     # stock system sends no LKAS -> no forwarding, and OP is allowed to TX
@@ -252,7 +267,11 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     # Without LONG_CONTROL: stock DAS_control is forwarded, openpilot TX is cancel-only
     self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1))
     self.safety.init_tests()
+    # OFF is the stock car: both stock messages forwarded
     self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self._set_hw1_mode(HW1_COMMA)  # cancel-only TX is a comma-mode question
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))  # stock TACC still forwarded
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
     self.safety.set_controls_allowed(True)
     for acc_state in range(16):
@@ -288,9 +307,9 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
       self.safety.set_controls_allowed(False)
       self.assertTrue(self._rx(self._pcm_status_msg(True)))
       self.assertFalse(self.safety.get_controls_allowed(), acc_state)
-      # Autopark ends: blocking resumes and a cruise rising edge engages again
+      # Autopark ends back in OFF, which is still the stock car; cruise then decides
       self.assertTrue(self._rx(self._long_control_msg(10, acc_state=4, bus=2)))
-      self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
       self.assertTrue(self._rx(self._pcm_status_msg(True)))
       self.assertTrue(self.safety.get_controls_allowed(), acc_state)
 
@@ -365,7 +384,74 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     # Brake/cancel (cruise off) is the only way out; next single pull can choose comma again
     self.assertTrue(self._rx(self._user_brake_msg(True)))
     self.assertTrue(self._rx(self._pcm_status_msg(False)))
-    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))  # OFF: stock car again
+
+  def test_hw1_off_is_the_stock_car(self):
+    for longitudinal in (False, True):
+      for aeb_event in range(4):  # none/active/fault/...: all stock traffic in OFF
+        self._reset_hw1(longitudinal=longitudinal)
+        self.assertEqual(HW1_OFF, self._hw1_mode())
+        self.assertTrue(self._rx(self._long_control_msg(10, aeb_event=aeb_event, bus=2)))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl), (longitudinal, aeb_event))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), (longitudinal, aeb_event))
+        # every openpilot TX is refused, even with controls (wrongly) allowed
+        self.safety.set_controls_allowed(True)
+        for steer_type in range(4):
+          self.assertFalse(self._tx(self._angle_cmd_msg(0, state=steer_type, increment_timer=False)), steer_type)
+        for acc_state in (4, 13):  # ACC_ON and the silent cancel included
+          self.assertFalse(self._tx(self._long_control_msg(10, acc_state=acc_state)), acc_state)
+    # a stock angle frame in OFF (Autopark steering, say) latches nothing by itself:
+    # no factory, no blocked, and Autopark still needs its own DAS_accState
+    self._reset_hw1()
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=True, increment_timer=False, bus=2)))
+    self.assertEqual(HW1_OFF, self._hw1_mode())
+    self.assertFalse(self.safety.safety_a.state.tesla_autopark)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
+  def test_hw1_pending_and_factory_command(self):
+    for armed in (False, True):
+      self._reset_hw1()  # longitudinal on: the strictest forwarding case
+      self.safety.set_timer(0)
+      if armed:  # double down before cruise
+        for stalk in (32, 0, 32, 0):
+          self.assertTrue(self._rx(self._stalk_msg(stalk)))
+      self.assertTrue(self._rx(self._pcm_status_msg(True)))
+      self.assertEqual(HW1_PENDING, self._hw1_mode(), armed)
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))  # neither steers
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))  # stock TACC meanwhile
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, state=False, increment_timer=False)))  # inactive only
+      self.assertFalse(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=4)))
+      # camera angle control in the window is factory at once, armed or not
+      self.assertTrue(self._rx(self._angle_cmd_msg(0, state=True, increment_timer=False, bus=2)))
+      self.assertEqual(HW1_FACTORY, self._hw1_mode(), armed)
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+      self.assertFalse(self._tx(self._angle_cmd_msg(0, state=False, increment_timer=False)))
+
+  def test_hw1_longitudinal_aeb_ordering(self):
+    # Experimental longitudinal replaces stock DAS_control only in comma mode
+    for mode in (HW1_OFF, HW1_PENDING, HW1_FACTORY, HW1_BLOCKED):
+      self._reset_hw1()
+      self._set_hw1_mode(mode)
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), mode)
+    self._reset_hw1()
+    self._set_hw1_mode(HW1_COMMA)
+    self.safety.set_controls_allowed(True)
+    # Ordering limitation, stated not hidden: before an AEB_ACTIVE frame has been
+    # received the stock message is blocked, so if panda firmware forwards before it
+    # runs the rx hook, that first AEB frame is lost. After receipt it is forwarded.
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+    self.assertTrue(self._rx(self._long_control_msg(10, aeb_event=1, bus=2)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=4)))  # openpilot TX blocked under AEB
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+    for aeb_event in (0, 2, 3):  # an AEB fault/other event is suppressed in comma, not forwarded
+      self.assertTrue(self._rx(self._long_control_msg(10, aeb_event=aeb_event, bus=2)))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), aeb_event)
+
 
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
