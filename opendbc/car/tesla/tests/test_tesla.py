@@ -1,12 +1,16 @@
 import re
 import unittest
+from collections import defaultdict
+from unittest.mock import patch
 
-from opendbc.car import gen_empty_fingerprint
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.structs import CarParams
+from opendbc.car.tesla.carstate import CarState
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.fingerprints import FW_VERSIONS
-from opendbc.car.tesla.radar_interface import RADAR_START_ADDR
-from opendbc.car.tesla.values import CAR
+from opendbc.car.tesla.radar_interface import RADAR_START_ADDR, RadarInterface
+from opendbc.car.tesla.values import CAR, TeslaSafetyFlags
 
 Ecu = CarParams.Ecu
 
@@ -86,3 +90,82 @@ class TestTeslaFingerprint(unittest.TestCase):
         fingerprint[1][RADAR_START_ADDR] = 8
       CP = CarInterface.get_params(CAR.TESLA_MODEL_X, fingerprint, [], False, False, False)
       assert CP.radarUnavailable  # Always unavailable since no radar DBC
+
+
+class TestTeslaHW1LongitudinalOptIn(unittest.TestCase):
+  def test_hw1_default_off(self):
+    for car in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      for alpha_long, is_release, expected in ((False, False, False), (False, True, False),
+                                                (True, True, False), (True, False, True)):
+        CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], alpha_long, is_release, False)
+        assert CP.alphaLongitudinalAvailable
+        assert CP.openpilotLongitudinalControl == expected, (car, alpha_long, is_release)
+        assert bool(CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.LONG_CONTROL.value) == expected
+        assert CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.FLAG_HW1.value
+
+  def test_hw23_unchanged(self):
+    # HW2/HW3 keep forced longitudinal; only HW1 gained an opt-in
+    for car in (CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW2, CAR.TESLA_MODEL_S_HW3):
+      CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, True, False)
+      assert CP.openpilotLongitudinalControl
+      assert CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.LONG_CONTROL.value
+
+
+class TestBoschRadarStaleness(unittest.TestCase):
+  def _radar(self):
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_S_HW1, gen_empty_fingerprint(), [], False, False, False)
+    ri = RadarInterface(CP)
+    assert ri.bosch_radar and ri.rcp is not None
+    self.frames = []
+    patcher = patch.object(RadarInterfaceBase, "update", lambda _self, _can: self.frames.pop(0))
+    patcher.start()
+    self.addCleanup(patcher.stop)
+    return ri
+
+  def test_fresh_repeat_then_can_error(self):
+    ri = self._radar()
+    frame = structs.RadarData()
+    self.frames = [frame, None, None, None]
+    assert ri.update([(0, [])]) is frame
+    assert ri.update([(400_000_000, [])]) is frame  # fresh enough to repeat
+    stale = ri.update([(600_000_000, [])])
+    assert stale is not None and stale.errors.canError and len(stale.points) == 0
+    assert ri.update([(700_000_000, [])]).errors.canError  # stays faulted, no stale points
+
+  def test_recovery_and_startup(self):
+    ri = self._radar()
+    frame = structs.RadarData()
+    self.frames = [None, None, frame]
+    assert ri.update([(0, [])]) is None  # startup grace
+    assert ri.update([(3_000_000_000, [])]).errors.canError  # never arrived
+    assert ri.update([(3_100_000_000, [])]) is frame  # a real frame recovers it
+
+
+class _FakeParser:
+  def __init__(self):
+    self.vl = defaultdict(lambda: defaultdict(float))
+
+
+class TestTeslaHW1CarState(unittest.TestCase):
+  def _update(self, steering_type=0, hold=1, speed_kph=50.0, cruise=2):
+    CP = CarInterface.get_params(CAR.TESLA_MODEL_S_HW1, gen_empty_fingerprint(), [], False, False, False)
+    parsers = {b: _FakeParser() for b in (Bus.party, Bus.ap_party, Bus.pt, Bus.ap_pt, Bus.chassis)}
+    parsers[Bus.ap_party].vl["DAS_steeringControl"]["DAS_steeringControlType"] = steering_type
+    parsers[Bus.chassis].vl["DI_state"]["DI_vehicleHoldState"] = hold
+    parsers[Bus.chassis].vl["DI_state"]["DI_cruiseState"] = cruise
+    parsers[Bus.chassis].vl["ESP_B"]["ESP_vehicleSpeed"] = speed_kph
+    return CarState(CP).update_legacy(parsers)
+
+  def test_stock_autosteer_conflict(self):
+    assert not self._update(steering_type=0).invalidLkasSetting  # TACC alone
+    assert self._update(steering_type=1).invalidLkasSetting      # stock ANGLE_CONTROL
+    assert not self._update(steering_type=2).invalidLkasSetting  # LKAS has its own event
+    assert not self._update(steering_type=3).invalidLkasSetting  # emergency lane keep
+
+  def test_hold_and_standstill(self):
+    assert self._update(hold=3).brakeHoldActive
+    assert not self._update(hold=1).brakeHoldActive
+    assert not self._update(hold=5).parkingBrake  # no verified EPB state, never invented
+    stopped = self._update(speed_kph=0.0, cruise=2)
+    assert stopped.standstill and not stopped.cruiseState.standstill  # see carstate.py: resume deadlock
+    assert not self._update(speed_kph=50.0, cruise=2).standstill

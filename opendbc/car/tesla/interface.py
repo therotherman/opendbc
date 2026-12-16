@@ -84,7 +84,19 @@ class CarInterface(CarInterfaceBase):
     ret.radarUnavailable = candidate in (CAR.TESLA_MODEL_S_HW2, )
 
     ret.alphaLongitudinalAvailable = True
-    ret.openpilotLongitudinalControl = True
-    ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.LONG_CONTROL.value
+    if candidate in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      # HW1 longitudinal is a real opt-in, defaulting to stock TACC with openpilot steering.
+      # Modern Tesla gates on alpha_long alone; HW1 also requires a non-release build, since
+      # AlphaLongitudinalEnabled is a development-only param and the panda LONG_CONTROL flag
+      # is only honoured in ALLOW_DEBUG builds. Without this, safety is cancel-only and the
+      # stock DAS_control is forwarded (see safety/modes/tesla_legacy.h).
+      if alpha_long and not is_release:
+        ret.openpilotLongitudinalControl = True
+        ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.LONG_CONTROL.value
+    else:
+      # HW2/HW3 behaviour is unchanged: longitudinal has always been forced on, and its
+      # DAS_control runs on the external panda, which does not receive LONG_CONTROL here.
+      ret.openpilotLongitudinalControl = True
+      ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.LONG_CONTROL.value
 
     return ret

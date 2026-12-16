@@ -4,8 +4,9 @@ from opendbc.car.tesla.values import CANBUS, CarControllerParams
 
 
 class TeslaCANRaven:
-  def __init__(self, packers):
+  def __init__(self, packers, hw1=False):
     self.packers = packers
+    self.hw1 = hw1
     self.CCP = CarControllerParams
     self.jerk_upper = self.CCP.JERK_LIMIT_MAX
     self.jerk_lower = self.CCP.JERK_LIMIT_MIN
@@ -32,6 +33,10 @@ class TeslaCANRaven:
     set_speed = max(v_ego * CV.MS_TO_KPH, 0)
     if active:
       set_speed = 0 if accel < 0 else V_CRUISE_MAX
+    if self.hw1:
+      # HW1 panda safety rejects DAS_setSpeed above 145 kph in every state, so an
+      # inactive/cancel message above that speed must be clamped or cancel would be lost
+      set_speed = min(set_speed, V_CRUISE_MAX)
 
     if gas_pressed:
       self.jerk_upper = self.jerk_lower = 0.0

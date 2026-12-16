@@ -32,7 +32,7 @@ class CarController(CarControllerBase):
         CANBUS.autopilot_powertrain = CANBUS.autopilot_party
 
       self.packers = {CANBUS.party: CANPacker(dbc_names[Bus.party]), CANBUS.powertrain: CANPacker(dbc_names[Bus.pt])}
-      self.tesla_can = TeslaCANRaven(self.packers)
+      self.tesla_can = TeslaCANRaven(self.packers, hw1=CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1))
       from opendbc.car.tesla.interface import CarInterface
       self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_HW3"))
 

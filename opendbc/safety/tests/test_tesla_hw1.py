@@ -63,7 +63,7 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
                                 self.define.dv["DAS_steeringControl"]["DAS_steeringControlType"].items()}
 
     self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1))
+    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1 | TeslaSafetyFlags.LONG_CONTROL))
     self.safety.init_tests()
 
   def _angle_cmd_msg(self, angle: float, state: bool | int, increment_timer: bool = True, bus: int = 0):
@@ -106,7 +106,8 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     values = {"DI_cruiseState": 2 if enable else 0}
     return self.packer.make_can_msg_safety("DI_state", 0, values)
 
-  def _long_control_msg(self, set_speed, acc_state=0, jerk_limits=(0, 0), accel_limits=(0, 0), aeb_event=0, bus=0):
+  def _long_control_msg(self, set_speed, acc_state=4,  # ACC_ON
+                        jerk_limits=(0, 0), accel_limits=(0, 0), aeb_event=0, bus=0):
     # HW1 uses DAS_control message (0x2b9)
     values = {
       "DAS_setSpeed": set_speed,
@@ -230,6 +231,37 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     self.assertFalse(self._tx(self._long_control_msg(set_speed=10, accel_limits=(-1.1, -0.6))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.6, -1.1))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.1, -0.1))))
+
+  def test_hw1_long_field_validation(self):
+    self.safety.set_controls_allowed(True)
+    # accState: only ACC_ON (4) and silent cancel (13, accel 0 only)
+    for acc_state in range(16):
+      self.assertEqual(acc_state in (4, 13), self._tx(self._long_control_msg(10, acc_state=acc_state)), acc_state)
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13, accel_limits=(1.0, 1.0))))
+    # setSpeed capped at 145 kph
+    self.assertTrue(self._tx(self._long_control_msg(145)))
+    self.assertFalse(self._tx(self._long_control_msg(145.1)))
+    self.assertFalse(self._tx(self._long_control_msg(400)))
+    # jerk limits: what the car port sends passes, beyond +/-4.9 m/s^3 does not
+    self.assertTrue(self._tx(self._long_control_msg(10, jerk_limits=(-4.9, 4.9))))
+    self.assertTrue(self._tx(self._long_control_msg(10, jerk_limits=(0, 0))))
+    self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(-5.5, 0))))
+    self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(0, 5.5))))
+
+  def test_hw1_stock_cancel_only_and_forwarding(self):
+    # Without LONG_CONTROL: stock DAS_control is forwarded, openpilot TX is cancel-only
+    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1))
+    self.safety.init_tests()
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.safety.set_controls_allowed(True)
+    for acc_state in range(16):
+      self.assertEqual(acc_state == 13, self._tx(self._long_control_msg(10, acc_state=acc_state)), acc_state)
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13, accel_limits=(-1.0, 0))))
+    self.assertFalse(self._tx(self._long_control_msg(200, acc_state=13)))
+    # stock AEB still blocks even the cancel
+    self.assertEqual(1, self._rx(self._long_control_msg(10, aeb_event=1, bus=2)))
+    self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
 
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below

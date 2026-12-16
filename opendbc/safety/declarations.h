@@ -387,6 +387,7 @@ typedef struct {
 
   bool tesla_legacy_external_panda;
   bool tesla_legacy_hw1;
+  bool tesla_legacy_longitudinal;  // HW1 only, see tesla_legacy.h
   uint32_t tesla_legacy_chassis_bus;
   uint32_t tesla_legacy_di_torque1_msg;
   uint32_t tesla_legacy_das_control_msg;

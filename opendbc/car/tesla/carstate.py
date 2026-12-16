@@ -190,8 +190,20 @@ class CarState(CarStateBase):
     elif speed_units == "MPH":
       ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.MPH_TO_MS, 1e-3)
     ret.cruiseState.available = cruise_state == "STANDBY" or ret.cruiseState.enabled
-    ret.cruiseState.standstill = False  # This needs to be false, since we can resume from stop without sending anything special
+    # cruiseState.standstill stays False on purpose, HW1 included. Setting it from DI STANDSTILL
+    # would pin longcontrol in its stopping state until the DI leaves standstill by itself, and
+    # Tesla has neither a resume message in this port nor a resumeRequired event upstream, so it
+    # could deadlock stop-and-go instead of prompting the driver. Whether HW1 needs a stalk/gas
+    # input to resume is unproven and must come from a stock TACC capture, not a guessed ACC_HOLD.
+    ret.cruiseState.standstill = False
     ret.standstill = cruise_state == "STANDSTILL"
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      # Real standstill from ESP speed as well: DI cruise STANDSTILL alone is not a vehicle signal
+      ret.standstill = ret.standstill or abs(ret.vEgoRaw) < 0.1
+      # DI_vehicleHoldState (already-parsed DI_state): 3 = STANDSTILL, the DI is holding the car.
+      # Upstream this is only a warning alert under openpilot longitudinal, never a disable.
+      # No parkingBrake: tesla_can has only an unvalued MCU_parkBrakeRequest, no EPB state.
+      ret.brakeHoldActive = cp_chassis.vl["DI_state"]["DI_vehicleHoldState"] == 3
     ret.accFaulted = cruise_state == "FAULT"
 
     # Gear
@@ -221,8 +233,17 @@ class CarState(CarStateBase):
     # LKAS
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
 
-    # Stock Autosteer should be off (includes FSD)
-    # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
+    # Stock Autosteer conflict, HW1 only. The stock DAS_steeringControl on bus 2 is already
+    # parsed for LKAS, and ANGLE_CONTROL (1) is the stock system actively commanding an angle:
+    # TACC alone sends NONE (0), LKAS is 2 and emergency lane keep is 3, so 1 means Autosteer
+    # (or self-park) was engaged, typically a double pull. Panda blocks its forwarding either
+    # way, so there is never dual steering; invalidLkasSetting makes it no-entry plus a
+    # permanent "Switch to Traffic-Aware Cruise Control to engage" alert upstream. It does not
+    # disable an already-engaged openpilot if Autosteer appears after the cruise rising edge.
+    # 0x399 AutopilotStatus is deliberately not parsed: unvalidated on a 2014 car, and lazily
+    # adding a message that may be absent would fail canValid.
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      ret.invalidLkasSetting = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 1
 
     # Buttons # ToDo: add Gap adjust button
 

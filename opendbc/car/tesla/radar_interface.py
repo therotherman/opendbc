@@ -11,6 +11,10 @@ BOSCH_RADAR_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODE
 BOSCH_NUM_POINTS = 32
 BOSCH_RADAR_POINT_FRQ = 8
 BOSCH_TRIGGER_MSG = 878
+# The 8 Hz Bosch frame may be repeated between triggers, but never for long: past this age
+# (4 missed periods) the radar is reported as a CAN error instead of republishing stale points
+BOSCH_MAX_FRAME_AGE_NANOS = 500_000_000
+BOSCH_STARTUP_GRACE_NANOS = 2_000_000_000  # no frame at all within this long is also a CAN error
 
 
 def _is_bosch_radar(CP):
@@ -55,15 +59,40 @@ class RadarInterface(RadarInterfaceBase):
       self.num_points = RADAR_MSG_COUNT // 2
 
     self.last_radar_data: structs.RadarData | None = None
+    self.last_radar_nanos: int | None = None
+    self.first_update_nanos: int | None = None
+    self.bosch_frame_seen = False
 
   def update(self, can_strings):
     ret = super().update(can_strings)
 
-    # Bosch trigger is 8 Hz, below the 20 Hz liveTracks service freq, so repeat the last frame
+    # Bosch trigger is 8 Hz, below the 20 Hz liveTracks service freq, so repeat the last frame,
+    # but only while it is fresh. Timestamps come from the CAN data itself, so this also holds in replay.
     if self.rcp is not None and self.bosch_radar:
-      if ret is None:
+      now_nanos = max((t for t, _ in can_strings), default=None)
+      if now_nanos is not None and self.first_update_nanos is None:
+        self.first_update_nanos = now_nanos
+
+      if ret is not None:
+        self.last_radar_data = ret
+        self.last_radar_nanos = now_nanos
+        self.bosch_frame_seen = True
+        return ret
+
+      if now_nanos is None:
         return self.last_radar_data
-      self.last_radar_data = ret
+      if self.last_radar_data is not None and self.last_radar_nanos is not None:
+        if now_nanos - self.last_radar_nanos <= BOSCH_MAX_FRAME_AGE_NANOS:
+          return self.last_radar_data
+      elif not self.bosch_frame_seen and self.first_update_nanos is not None and now_nanos - self.first_update_nanos <= BOSCH_STARTUP_GRACE_NANOS:
+        return None
+
+      # Radar died silently (or never arrived): drop the points and fault, do not republish forever
+      self.last_radar_data = None
+      self.pts.clear()
+      ret = structs.RadarData()
+      ret.errors.canError = True
+      return ret
 
     return ret
 
