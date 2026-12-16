@@ -46,14 +46,17 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   // Cruise
   if ((external_panda && msg_matches(msg, 0x256U, 0U)) ||
       (!external_panda && msg_matches(msg, 0x368U, chassis_bus))) {
-    // Cruise state
-    uint8_t cruise_state = (msg->data[1] >> 4) & 0x07U;
+    // Cruise state: DI_cruiseState is 4 bits on legacy (3 on Model 3/Y), so mask all of it.
+    // 0x07 aliased undefined states 10/11/12/14/15 onto ENABLED/STANDSTILL/OVERRIDE/PRE_*,
+    // letting panda allow controls for a cruise state carstate reads as not engaged.
+    uint8_t cruise_state = (msg->data[1] >> 4) & 0x0FU;
     bool cruise_engaged = (cruise_state == 2U) ||  // ENABLED
                           (cruise_state == 3U) ||  // STANDSTILL
                           (cruise_state == 4U) ||  // OVERRIDE
                           (cruise_state == 6U) ||  // PRE_FAULT
                           (cruise_state == 7U);    // PRE_CANCEL
     safety.vehicle_moving = cruise_state != 3U;  // STANDSTILL
+    cruise_engaged = cruise_engaged && !safety.tesla_autopark;
     pcm_cruise_check(cruise_engaged);
   }
 
@@ -61,6 +64,17 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   if ((external_panda || safety_setup.tesla_legacy_hw1) && msg_matches(msg, safety_setup.tesla_legacy_das_control_msg, 2U)) {
     // "AEB_ACTIVE"
     safety.tesla_stock_aeb = (msg->data[2] & 0x03U) == 1U;
+
+    if (safety_setup.tesla_legacy_hw1) {
+      // Autopark/Summon state: on HW1 the camera commands it through DAS_accState
+      uint8_t acc_state = msg->data[1] >> 4;  // DAS_accState
+      bool tesla_autopark_now = (acc_state == 5U) ||   // APC_BACKWARD
+                                (acc_state == 6U) ||   // APC_FORWARD
+                                (acc_state == 7U) ||   // APC_COMPLETE
+                                (acc_state == 11U);    // APC_SELFPARK_START
+
+      tesla_latch_rising_edge(tesla_autopark_now, &safety.tesla_autopark_prev, &safety.tesla_autopark, safety.cruise_engaged_prev);
+    }
   }
 
   // DAS_steeringControl
@@ -80,7 +94,8 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     .frequency = 50U,
   };
 
-  // NOTE: based off TESLA_MODEL_S_HW3 to match openpilot
+  // NOTE: based off TESLA_MODEL_S_HW3. FLAG_HW1 covers S and X, so safety stays at 15.0
+  // even though S HW1's controller limits at its learned 14.0 (below safety, never above)
   const AngleSteeringParams TESLA_LEGACY_STEERING_PARAMS = {
     .slip_factor = -0.0005666493436310427f,  // calc_slip_factor(VM)
     .steer_ratio = 15.f,
@@ -95,6 +110,11 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
 
   const bool external_panda = safety_setup.tesla_legacy_external_panda;
   bool violation = false;
+
+  // Don't send any messages when Autopark is active (HW1; see the rx hook)
+  if (safety.tesla_autopark) {
+    violation = true;
+  }
 
   // Steering control: (0.1 * val) - 1638.35 in deg.
   if (!external_panda && (msg->addr == 0x488U)) {
@@ -186,7 +206,8 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
   const bool hw1 = safety_setup.tesla_legacy_hw1;
   bool block_msg = false;
 
-  if (bus_num == 2) {
+  // Stock Autopark keeps its own steering and longitudinal: block nothing while it runs
+  if ((bus_num == 2) && !safety.tesla_autopark) {
     // APS_eacMonitor
     if (!external_panda && !hw1 && (addr == 0x27d)) {
       block_msg = true;
@@ -232,6 +253,9 @@ static safety_config tesla_legacy_init(uint16_t param) {
 #else
   SAFETY_UNUSED(TESLA_FLAG_LONGITUDINAL_CONTROL);
 #endif
+  // Assume Autopark on HW1 startup until the camera's DAS_control (25 Hz) says otherwise,
+  // so starting up during Autopark doesn't fault it. Like modern Tesla.
+  safety.tesla_autopark = hw1;
   safety_setup.tesla_legacy_chassis_bus = 0U;
   safety_setup.tesla_legacy_di_torque1_msg = 0x106U;
   safety_setup.tesla_legacy_das_control_msg = external_panda ? 0x2bfU : 0x2b9U;

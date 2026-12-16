@@ -63,6 +63,7 @@ class CAR(Platforms):
     [TeslaCarDocsHW4("Tesla Model X (with HW4) 2024")],
     CarSpecs(wheelbase=2.960, steerRatio=12.0),
   )
+  # Untested: no route (non_tested_cars), one EPS firmware, specs shared with S/HW2
   TESLA_MODEL_X_HW1 = TeslaPlatformConfig(
     [CarDocs("Tesla Model X (with HW1) 2014-16", "All", car_parts=CarParts.common([CarHarness.tesla_model_x_hw1]))],
     CarSpecs(wheelbase=2.960, steerRatio=15.0),
@@ -89,7 +90,7 @@ class CAR(Platforms):
   )
   TESLA_MODEL_S_HW1 = TeslaPlatformConfig(
     [CarDocs("Tesla Model S (with HW1) 2014-16", "All", car_parts=CarParts.common([CarHarness.tesla_model_s_hw1]))],
-    CarSpecs(wheelbase=2.960, steerRatio=15.0),
+    CarSpecs(wheelbase=2.960, steerRatio=14.0),  # learned values, upstream PR #4130; S only, X HW1 unverified
     {
       Bus.chassis: 'tesla_can',
       Bus.party: 'tesla_can',

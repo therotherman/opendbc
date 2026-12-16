@@ -11,6 +11,9 @@ class CarState(CarStateBase):
     self.can_define = CANDefine(DBC[CP.carFingerprint][Bus.party])
 
     if self.CP.carFingerprint in LEGACY_CARS:
+      # CANBUS is process-global: reset it first, so a candidate constructed earlier in this
+      # process (e.g. HW3, radar on bus 5) can't leave HW1 parsing the radar on the wrong bus
+      CANBUS.powertrain, CANBUS.chassis, CANBUS.autopilot_powertrain, CANBUS.radar = 4, 5, 6, 1
       if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
         CANBUS.chassis = 1
         CANBUS.radar = 5
@@ -37,8 +40,7 @@ class CarState(CarStateBase):
     self.hands_on_level = 0
     self.das_control = None
 
-  def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
-    autopark_now = autopark_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
+  def update_autopark_state(self, autopark_now: bool, cruise_enabled: bool):
     if autopark_now and not self.autopark_prev and not self.cruise_enabled_prev:
       self.autopark = True
     if not autopark_now:
@@ -89,7 +91,7 @@ class CarState(CarStateBase):
 
     autopark_state = self.can_define.dv["DI_state"]["DI_autoparkState"].get(int(cp_party.vl["DI_state"]["DI_autoparkState"]), None)
     cruise_enabled = cruise_state in ("ENABLED", "STANDSTILL", "OVERRIDE", "PRE_FAULT", "PRE_CANCEL")
-    self.update_autopark_state(autopark_state, cruise_enabled)
+    self.update_autopark_state(autopark_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED"), cruise_enabled)
 
     # Match panda safety cruise engaged logic
     ret.cruiseState.enabled = cruise_enabled and not self.autopark
@@ -183,8 +185,15 @@ class CarState(CarStateBase):
 
     cruise_enabled = cruise_state in ("ENABLED", "STANDSTILL", "OVERRIDE", "PRE_FAULT", "PRE_CANCEL")
 
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      # Autopark/Summon is commanded by the camera in DAS_accState (DBC values, upstream PR
+      # #4130; untested on a real HW1 car here). Without this, cruise reads enabled during Autopark and openpilot
+      # would spam DAS_control cancels at it while panda blocks the stock steering.
+      acc_state = self.can_defines["DAS_control"]["DAS_accState"].get(int(cp_ap_pt.vl["DAS_control"]["DAS_accState"]), None)
+      self.update_autopark_state(acc_state in ("APC_BACKWARD", "APC_FORWARD", "APC_COMPLETE", "APC_SELFPARK_START"), cruise_enabled)
+
     # Match panda safety cruise engaged logic
-    ret.cruiseState.enabled = cruise_enabled
+    ret.cruiseState.enabled = cruise_enabled and not self.autopark
     if speed_units == "KPH":
       ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS, 1e-3)
     elif speed_units == "MPH":

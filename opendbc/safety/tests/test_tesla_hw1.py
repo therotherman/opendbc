@@ -263,6 +263,44 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     self.assertEqual(1, self._rx(self._long_control_msg(10, aeb_event=1, bus=2)))
     self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
 
+  def _reset_hw1(self, longitudinal=True):
+    param = TeslaSafetyFlags.FLAG_HW1 | (TeslaSafetyFlags.LONG_CONTROL if longitudinal else 0)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(param))
+    self.safety.init_tests()
+
+  def test_cruise_state_is_4_bits(self):
+    # DI_cruiseState is 4 bits on legacy: undefined 8-15 must not alias onto an engaged state
+    for cruise_state in range(16):
+      self._reset_hw1()
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": cruise_state})))
+      self.assertEqual(cruise_state in (2, 3, 4, 6, 7), self.safety.get_controls_allowed(), cruise_state)
+
+  def test_autopark(self):
+    for acc_state in (5, 6, 7, 11):  # APC_BACKWARD/FORWARD/COMPLETE/SELFPARK_START
+      self._reset_hw1()
+      self.assertTrue(self._rx(self._long_control_msg(10, acc_state=acc_state, bus=2)))
+      # stock Autopark keeps its own steering and longitudinal, openpilot sends nothing
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self._angle_cmd_msg(0, state=False)))
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+      self.safety.set_controls_allowed(False)
+      self.assertTrue(self._rx(self._pcm_status_msg(True)))
+      self.assertFalse(self.safety.get_controls_allowed(), acc_state)
+      # Autopark ends: blocking resumes and a cruise rising edge engages again
+      self.assertTrue(self._rx(self._long_control_msg(10, acc_state=4, bus=2)))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertTrue(self._rx(self._pcm_status_msg(True)))
+      self.assertTrue(self.safety.get_controls_allowed(), acc_state)
+
+    # an APC state appearing while cruise is already engaged does not latch
+    self._reset_hw1()
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.assertTrue(self._rx(self._long_control_msg(10, acc_state=6, bus=2)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, state=False)))
+
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
     pass
@@ -331,6 +369,19 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
 
         # Recover
         self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+
+
+class TestTeslaLegacyIgnition(common.CanIgnitionSafetyTest):
+  DBC = "tesla_can"
+  IGNITION_VALUES = range(2)
+  IGNITION_ON_VALUES = {1}  # GTW_driveRailReq
+  IGNITION_COUNTER_MOD = 16
+  IGNITION_BUSES = (0, 1)  # GTW_status is on bus 0 or 1 depending on the harness
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    # No GTW_statusChecksum: it is unverified against a real capture, so safety must not
+    # require it (see ignition.h). Per-bus counters are covered by the common tests.
+    return self.packer.make_can_msg_safety("GTW_status", bus, {"GTW_driveRailReq": value, "GTW_statusCounter": counter})
 
 
 if __name__ == "__main__":

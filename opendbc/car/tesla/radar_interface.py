@@ -10,11 +10,15 @@ RADAR_MSG_COUNT = 80  # 40 points * 2 messages each
 BOSCH_RADAR_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2)
 BOSCH_NUM_POINTS = 32
 BOSCH_RADAR_POINT_FRQ = 8
+BOSCH_HW1_RADAR_POINT_FRQ = 10  # 9-12 Hz observed on HW1 (upstream PR #4130); HW2 unmeasured, left at 8
 BOSCH_TRIGGER_MSG = 878
-# The 8 Hz Bosch frame may be repeated between triggers, but never for long: past this age
-# (4 missed periods) the radar is reported as a CAN error instead of republishing stale points
+# The Bosch frame may be repeated between triggers, but never for long: past this age
+# the radar is reported as a CAN error instead of republishing stale points
 BOSCH_MAX_FRAME_AGE_NANOS = 500_000_000
 BOSCH_STARTUP_GRACE_NANOS = 2_000_000_000  # no frame at all within this long is also a CAN error
+# HW1 radar takes ~5 s after ignition to start sending (PR #4130); 10 s is margin on top of that
+BOSCH_HW1_STARTUP_GRACE_NANOS = 10_000_000_000
+HW1_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1)
 
 
 def _is_bosch_radar(CP):
@@ -28,9 +32,9 @@ def get_radar_can_parser(CP):
   is_bosch = _is_bosch_radar(CP)
 
   if is_bosch:
-    messages = [('TeslaRadarSguInfo', 8)]
     num_points = BOSCH_NUM_POINTS
-    freq = BOSCH_RADAR_POINT_FRQ
+    freq = BOSCH_HW1_RADAR_POINT_FRQ if CP.carFingerprint in HW1_CARS else BOSCH_RADAR_POINT_FRQ
+    messages = [('TeslaRadarSguInfo', freq)]
   else:
     messages = [('RadarStatus', 16)]
     num_points = RADAR_MSG_COUNT // 2
@@ -62,11 +66,12 @@ class RadarInterface(RadarInterfaceBase):
     self.last_radar_nanos: int | None = None
     self.first_update_nanos: int | None = None
     self.bosch_frame_seen = False
+    self.startup_grace_nanos = BOSCH_HW1_STARTUP_GRACE_NANOS if CP.carFingerprint in HW1_CARS else BOSCH_STARTUP_GRACE_NANOS
 
   def update(self, can_strings):
     ret = super().update(can_strings)
 
-    # Bosch trigger is 8 Hz, below the 20 Hz liveTracks service freq, so repeat the last frame,
+    # Bosch trigger is below the 20 Hz liveTracks service freq, so repeat the last frame,
     # but only while it is fresh. Timestamps come from the CAN data itself, so this also holds in replay.
     if self.rcp is not None and self.bosch_radar:
       now_nanos = max((t for t, _ in can_strings), default=None)
@@ -84,7 +89,7 @@ class RadarInterface(RadarInterfaceBase):
       if self.last_radar_data is not None and self.last_radar_nanos is not None:
         if now_nanos - self.last_radar_nanos <= BOSCH_MAX_FRAME_AGE_NANOS:
           return self.last_radar_data
-      elif not self.bosch_frame_seen and self.first_update_nanos is not None and now_nanos - self.first_update_nanos <= BOSCH_STARTUP_GRACE_NANOS:
+      elif not self.bosch_frame_seen and self.first_update_nanos is not None and now_nanos - self.first_update_nanos <= self.startup_grace_nanos:
         return None
 
       # Radar died silently (or never arrived): drop the points and fault, do not republish forever
@@ -103,7 +108,7 @@ class RadarInterface(RadarInterfaceBase):
 
     if self.bosch_radar:
       radar_status = rcp.vl['TeslaRadarSguInfo']
-      if radar_status['RADC_HWFail']:
+      if radar_status['RADC_HWFail'] or radar_status['RADC_SensorDirty']:
         ret.errors.radarFault = True
     else:
       radar_status = rcp.vl['RadarStatus']

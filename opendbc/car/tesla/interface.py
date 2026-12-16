@@ -58,7 +58,9 @@ class CarInterface(CarInterfaceBase):
   def _get_params_sx(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "tesla"
 
-    if not any(0x201 in f for f in fingerprint.values()):
+    # SDM1 is read from the chassis bus (bus 1 on HW3, the party bus otherwise); the same
+    # address on another bus (e.g. the radar's) must not make carstate wait for it forever
+    if 0x201 not in fingerprint[1 if candidate == CAR.TESLA_MODEL_S_HW3 else CANBUS.party]:
       ret.flags |= TeslaLegacyParams.NO_SDM1.value
 
     if candidate in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1, ):
@@ -81,6 +83,8 @@ class CarInterface(CarInterfaceBase):
     ret.steerAtStandstill = True
 
     ret.steerControlType = structs.CarParams.SteerControlType.angle
+    # HW1 deliberately not radarUnavailable when 0x199 is absent (cf. PR #4130): that would
+    # silently allow vision-only longitudinal. A missing radar faults as a CAN error instead.
     ret.radarUnavailable = candidate in (CAR.TESLA_MODEL_S_HW2, )
 
     ret.alphaLongitudinalAvailable = True

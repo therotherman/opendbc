@@ -34,7 +34,10 @@ class CarController(CarControllerBase):
       self.packers = {CANBUS.party: CANPacker(dbc_names[Bus.party]), CANBUS.powertrain: CANPacker(dbc_names[Bus.pt])}
       self.tesla_can = TeslaCANRaven(self.packers, hw1=CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1))
       from opendbc.car.tesla.interface import CarInterface
-      self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_HW3"))
+      # S HW1's limiter follows its own platform (steerRatio 14.0, below safety's 15.0);
+      # the rest keep the HW3 model safety was based on
+      self.VM = VehicleModel(CarInterface.get_non_essential_params(
+        "TESLA_MODEL_S_HW1" if CP.carFingerprint == CAR.TESLA_MODEL_S_HW1 else "TESLA_MODEL_S_HW3"))
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
