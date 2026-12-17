@@ -550,6 +550,60 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
       self.assertTrue(self.safety.get_controls_allowed())
       self.assertEqual(HW1_PENDING, self._hw1_mode())
 
+  def _hw1_comma_engage(self, brake_in_window=False):
+    # double down, cruise on at t=0 (PENDING, controls allowed), latch at the 1.5 s window
+    self._reset_hw1()
+    self.safety.safety_heartbeat(False)  # openpilot does not engage during PENDING
+    self._hw1_down(0)
+    self._hw1_down(300_000)
+    self.safety.set_timer(400_000)
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertEqual(HW1_PENDING, self._hw1_mode())
+    # the 1 Hz heartbeat check can land twice inside the window
+    self.safety.safety_heartbeat_check()
+    if brake_in_window:
+      self.assertTrue(self._rx(self._vehicle_moving_msg(10)))
+      self.assertTrue(self._rx(self._user_brake_msg(True)))
+      self.assertTrue(self._rx(self._user_brake_msg(False)))
+      self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.safety_heartbeat_check()
+    self.safety.set_timer(1_900_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertEqual(HW1_COMMA, self._hw1_mode())
+
+  def test_hw1_comma_latch_heartbeat_grace(self):
+    # Checks that fell in PENDING do not count against COMMA: three fresh checks, like stock
+    self._hw1_comma_engage()
+    self.assertTrue(self.safety.get_controls_allowed())
+    for copy in (self.safety.safety_a, self.safety.safety_b):
+      self.assertEqual(0, copy.state.heartbeat_engaged_mismatches)
+    self.safety.safety_heartbeat_check()
+    self.safety.safety_heartbeat_check()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.safety_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed())  # openpilot never engaged: still exits
+    self.assertEqual(HW1_COMMA, self._hw1_mode())
+    # an engaged heartbeat inside the grace keeps controls
+    self._hw1_comma_engage()
+    self.safety.safety_heartbeat_check()
+    self.safety.safety_heartbeat_check()
+    self.safety.safety_heartbeat(True)
+    for _ in range(5):
+      self.safety.safety_heartbeat_check()
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_hw1_comma_latch_never_rearms(self):
+    # Controls lost during PENDING (brake) stay lost at the COMMA latch, whatever the heartbeat says
+    self._hw1_comma_engage(brake_in_window=True)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.safety_heartbeat(True)
+    for _ in range(3):
+      self.safety.safety_heartbeat_check()
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, state=True, increment_timer=False)))
+
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
     pass
