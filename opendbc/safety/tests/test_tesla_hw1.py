@@ -458,6 +458,98 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
       self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), aeb_event)
 
 
+  def test_hw1_refused_angle_frame_keeps_baseline(self):
+    # A frame refused for a reason known before the angle limits (decision window,
+    # blocked, stock LKAS) never reaches EPAS, so it must not become the rate-limit
+    # baseline (desired_angle_last) that the next frame is checked against
+    for mode, stock_lkas in ((HW1_PENDING, False), (HW1_BLOCKED, False), (HW1_COMMA, True)):
+      self._reset_hw1()
+      self._set_hw1_mode(mode)
+      self.assertTrue(self._rx(self._angle_meas_msg(0)))
+      if stock_lkas:
+        self.assertTrue(self._rx(self._angle_cmd_msg(0, state=2, increment_timer=False, bus=2)))
+        self.assertTrue(self.safety.safety_a.state.tesla_stock_lkas)
+      self.safety.set_controls_allowed(True)
+      self.safety.set_desired_angle_last(0)
+      self.assertFalse(self._tx(self._angle_cmd_msg(1, state=True, increment_timer=False)), mode)
+      self.assertEqual(0, self.safety.safety_a.state.desired_angle_last, mode)
+      self.assertEqual(0, self.safety.safety_b.state.desired_angle_last, mode)
+
+  def _hw1_down(self, ts):
+    self.safety.set_timer(ts)
+    self.assertTrue(self._rx(self._stalk_msg(32)))
+    self.assertTrue(self._rx(self._stalk_msg(0)))
+
+  def _hw1_idle(self, ts):
+    self.safety.set_timer(ts)
+    self.assertTrue(self._rx(self._stalk_msg(0)))
+
+  def test_hw1_lone_down_expires(self):
+    # A lone stalk down is forgotten once the double-down window has passed. Without
+    # that, the timestamp wraps every 2^32 us (~71.6 min) and a single down far later
+    # pairs with the old one and arms comma.
+    # The window is inclusive: exactly 1 s later the down still pairs
+    self._reset_hw1()
+    self._hw1_down(0)
+    self._hw1_down(1_000_000)
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed)
+    # 1 s: remembered; 1 s + 1 us: forgotten
+    self._reset_hw1()
+    self._hw1_down(0)
+    self._hw1_idle(1_000_000)
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_down_seen)
+    self._hw1_idle(1_000_001)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_down_seen)
+    self._hw1_down(1_500_000)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed)
+    # 2^32 us later the timestamp reads 0.5 s after the old down: a single down must not arm
+    self._reset_hw1()
+    self._hw1_down(0)
+    self._hw1_idle(2_000_000)
+    self._hw1_down(500_000)  # 2^32 + 500,000 us after the first down
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed)
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_down_seen)  # it is a new first down
+    # A real double down across the wrap still arms, and expiry is exact across the wrap too
+    start = 2**32 - 200_000
+    self._reset_hw1()
+    self._hw1_down(start)
+    self._hw1_down(299_999)  # 499,999 us later
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed)
+    self._reset_hw1()
+    self._hw1_down(start)
+    self._hw1_idle(800_000)  # exactly 1 s later
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_down_seen)
+    self._hw1_idle(800_001)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_down_seen)
+
+  def test_hw1_boot_assumes_autopark(self):
+    # init_tests() clears the startup Autopark latch for the generic tests. This checks
+    # the real post-init state: openpilot sends nothing and nothing is blocked until the
+    # camera's DAS_control says Autopark is not running
+    for longitudinal in (False, True):
+      param = TeslaSafetyFlags.FLAG_HW1 | (TeslaSafetyFlags.LONG_CONTROL if longitudinal else 0)
+      self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(param))
+      self.assertTrue(self.safety.safety_a.state.tesla_autopark, longitudinal)
+      self.assertEqual(HW1_OFF, self._hw1_mode())
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
+      # cruise engaging under the startup latch neither allows controls nor starts the window
+      self.assertTrue(self._rx(self._pcm_status_msg(True)))
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertEqual(HW1_OFF, self._hw1_mode())
+      self.safety.set_controls_allowed(True)
+      for steer_type in range(4):
+        self.assertFalse(self._tx(self._angle_cmd_msg(0, state=steer_type, increment_timer=False)), steer_type)
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)))
+      self.safety.set_controls_allowed(False)
+      # the camera's first ordinary DAS_control clears the latch; the next cruise edge decides
+      self.assertTrue(self._rx(self._pcm_status_msg(False)))
+      self.assertTrue(self._rx(self._long_control_msg(10, acc_state=4, bus=2)))
+      self.assertFalse(self.safety.safety_a.state.tesla_autopark)
+      self.assertTrue(self._rx(self._pcm_status_msg(True)))
+      self.assertTrue(self.safety.get_controls_allowed())
+      self.assertEqual(HW1_PENDING, self._hw1_mode())
+
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
     pass
