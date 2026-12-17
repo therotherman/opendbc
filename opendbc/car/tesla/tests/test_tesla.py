@@ -188,7 +188,6 @@ class TestBoschRadarStaleness(unittest.TestCase):
       fake.vl["TeslaRadarSguInfo"]["RADC_HWFail"] = 0
       assert not ri._update(fake, set()).errors.radarFault  # SGUFail/misalignment are diagnostics, never a fault here
 
-
   def test_mismatched_point_halves_drop_the_point(self):
     # A point whose A and B halves disagree (Index != Index2) is not one measurement:
     # drop the old track instead of republishing its last position
