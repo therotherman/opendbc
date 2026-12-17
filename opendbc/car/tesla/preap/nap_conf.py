@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
   'pedal_calib_max': 99.6,
   'pedal_calib_zero': 0.0,
   'pedal_calib_factor': 1.0,
+  'follow_lead_enabled': False,
   'radar_enabled': False,
   'radar_behind_nosecone': False,
   'radar_offset': 0.0,
@@ -158,6 +159,14 @@ class NAPConf:
   @use_pedal.setter
   def use_pedal(self, value):
     self._put_param_bool(NAPParamKeys.PEDAL_ENABLED, 'use_pedal', value)
+
+  @property
+  def follow_lead_enabled(self):
+    return self._get_param_bool(NAPParamKeys.FOLLOW_LEAD_ENABLED, 'follow_lead_enabled')
+
+  @follow_lead_enabled.setter
+  def follow_lead_enabled(self, value):
+    self._put_param_bool(NAPParamKeys.FOLLOW_LEAD_ENABLED, 'follow_lead_enabled', value)
 
   @property
   def radar_enabled(self):

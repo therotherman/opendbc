@@ -35,6 +35,7 @@ class PreAPEngagement:
 
     self.preap_brake_pressed_prev = False
     self.last_stalk_non_cancel_ms = -10000
+    self.last_driver_stalk_ms = -10000
     self.prev_steering_disengage = False
 
   def handle_steering_disengage(self, steering_disengage):
@@ -55,7 +56,8 @@ class PreAPEngagement:
 
   def process_buttons(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
                       v_ego, speed_units, use_pedal, pedal_long_allowed,
-                      long_control_allowed, real_brake_pressed, di_cruise_state="OFF"):
+                      long_control_allowed, real_brake_pressed, di_cruise_state="OFF",
+                      acc_spoof_ms=0):
     button_events = []
 
     # Stalk-spoof intent flags are single-frame events. Clear at the top so
@@ -89,7 +91,7 @@ class PreAPEngagement:
 
     if cruise_buttons != prev_cruise_buttons:
       be = self._make_button_event(cruise_buttons, prev_cruise_buttons, curr_time_ms,
-                                   v_ego, speed_units, use_pedal)
+                                   v_ego, speed_units, use_pedal, acc_spoof_ms)
       button_events.append(be)
 
     # Double-pull window expired
@@ -173,7 +175,7 @@ class PreAPEngagement:
         self.preap_last_cc_spoof_ms = curr_time_ms
 
   def _make_button_event(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
-                         v_ego, speed_units, use_pedal):
+                         v_ego, speed_units, use_pedal, acc_spoof_ms=0):
     be = structs.CarState.ButtonEvent()
     be.pressed = cruise_buttons != CruiseButtons.IDLE
     state = cruise_buttons if be.pressed else prev_cruise_buttons
@@ -206,9 +208,19 @@ class PreAPEngagement:
       else:
         be.type = ButtonType.unknown
 
-    elif CruiseButtons.is_accel(state):
-      be.type = ButtonType.accelCruise
+    elif CruiseButtons.is_accel(state) or CruiseButtons.is_decel(state):
+      # Our own stalk-ACC step echoing back must not look like the driver
+      # changing the maximum speed.
+      if acc_spoof_ms and (curr_time_ms - acc_spoof_ms) < SPOOF_ECHO_WINDOW_MS:
+        be.type = ButtonType.unknown
+        return be
       if be.pressed:
+        self.last_driver_stalk_ms = curr_time_ms
+      if CruiseButtons.is_accel(state):
+        be.type = ButtonType.accelCruise
+      else:
+        be.type = ButtonType.decelCruise
+      if be.pressed and CruiseButtons.is_accel(state):
         self.last_stalk_non_cancel_ms = curr_time_ms
         # No-pedal: the DI handles speed adjust natively from the driver's
         # direct stalk message — NAP stays out. Only mutate our target when
@@ -222,9 +234,7 @@ class PreAPEngagement:
             self.pedal_speed_kph = max(self.pedal_speed_kph, actual_kph) + 5 * speed_uom_kph
           self.pedal_speed_kph = min(self.pedal_speed_kph, 270.0)
 
-    elif CruiseButtons.is_decel(state):
-      be.type = ButtonType.decelCruise
-      if be.pressed:
+      if be.pressed and CruiseButtons.is_decel(state):
         self.last_stalk_non_cancel_ms = curr_time_ms
         if use_pedal and self.enableLongControl:
           speed_uom_kph = CV.MPH_TO_KPH if speed_units == "MPH" else 1.0

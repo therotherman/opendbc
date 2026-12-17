@@ -9,6 +9,10 @@ from opendbc.car.tesla.values import CarControllerParams, CANBUS, LEGACY_CARS, C
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.tesla.preap.carcontroller import PreAPLongController, init_preap_can
 from opendbc.car.tesla.preap.stock_cc_spoofer import StockCCSpoofer
+from opendbc.car.tesla.preap.stalk_acc import StalkACC
+from opendbc.car.tesla.preap.nap_conf import nap_conf as _nap_conf
+from opendbc.car.common.conversions import Conversions as CV
+import time as _time
 
 
 def get_safety_CP():
@@ -37,6 +41,8 @@ class CarController(CarControllerBase):
       if CP.carFingerprint == CAR.TESLA_MODEL_S_PREAP:
         self.preap_long = PreAPLongController()
         self.stock_cc = StockCCSpoofer()
+        self.stalk_acc = StalkACC()
+        self._last_driver_stalk_ms = -10000
         self.tesla_can = init_preap_can(dbc_names, self.packers)
       else:
         self.tesla_can = TeslaCANRaven(self.packers)
@@ -113,6 +119,31 @@ class CarController(CarControllerBase):
     # pedal mode wants to drop a running stock CC — consumed by stock_cc below.
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self.preap_long.update(CC, CS, self.frame, self.tesla_can, CANBUS.party))
+
+    # Stalk-emulated ACC (no pedal, follow-lead opt-in): planner accel ->
+    # one-unit cruise set-speed steps, capped at the driver-set maximum
+    # (hudControl.setSpeed is vCruise). Pedal mode never reaches here.
+    CS.preap_acc_step_button = None
+    if self.CP.openpilotLongitudinalControl and not _nap_conf.use_pedal and _nap_conf.follow_lead_enabled:
+      driver_stalk_ms = getattr(CS, "preap_driver_stalk_ms", -10000)
+      if driver_stalk_ms != self._last_driver_stalk_ms:
+        self._last_driver_stalk_ms = driver_stalk_ms
+        if int(_time.time() * 1000) - driver_stalk_ms < 3000:
+          self.stalk_acc.note_driver_stalk(self.frame)
+      units = getattr(CS, "speed_units", "MPH") or "MPH"
+      to_units = CV.MS_TO_MPH if units == "MPH" else CV.MS_TO_KPH
+      CS.preap_acc_step_button = self.stalk_acc.update(
+        frame=self.frame,
+        active=bool(CC.longActive and CS.cruiseEnabled),
+        accel=float(actuators.accel),
+        v_ego_units=float(CS.out.vEgo) * to_units,
+        set_speed_units=getattr(CS, "di_cruise_set_units", None),
+        max_speed_units=float(CC.hudControl.setSpeed) * to_units if CC.hudControl.setSpeed > 0 else None,
+        speed_units=units,
+        di_cruise_state=getattr(CS, "di_cruise_state", "OFF"),
+        gas_pressed=bool(CS.out.gasPressed),
+        brake_pressed=bool(getattr(CS, "real_brake_pressed", False)),
+      )
 
     # Stock-CC stalk spoofs (CANCEL / SET_ACCEL). Independent of op-long —
     # the engagement FSM publishes its intent through CarState flags and the

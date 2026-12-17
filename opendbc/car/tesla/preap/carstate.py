@@ -77,13 +77,17 @@ def update_preap(cs, can_parsers):
   if speed_units is not None:
     cs.speed_units = speed_units
 
+  # DI_cruiseSet is the stock cruise set speed (readback for stalk ACC);
+  # DI_digitalSpeed is actual speed and must not pose as the set speed.
+  cs.di_cruise_set_units = float(cp_chassis.vl["DI_state"]["DI_cruiseSet"])
+  cs.real_brake_pressed = real_brake_pressed
   if cs.enableLongControl and nap_conf.use_pedal:
     ret.cruiseState.speed = cs.pedal_speed_kph * CV.KPH_TO_MS
-  else:
-    if speed_units == "KPH":
-      ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS, 1e-3)
-    elif speed_units == "MPH":
-      ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.MPH_TO_MS, 1e-3)
+  elif speed_units == "KPH":
+    ret.cruiseState.speed = max(cs.di_cruise_set_units * CV.KPH_TO_MS, 1e-3)
+  elif speed_units == "MPH":
+    ret.cruiseState.speed = max(cs.di_cruise_set_units * CV.MPH_TO_MS, 1e-3)
+  ret.cruiseState.speedCluster = ret.cruiseState.speed
 
   ret.cruiseState.standstill = False
   ret.standstill = cruise_state == "STANDSTILL"
@@ -130,7 +134,8 @@ def update_preap(cs, can_parsers):
   button_events = cs.engagement.process_buttons(
     cs.cruise_buttons, cs.prev_cruise_buttons, curr_time_ms,
     ret.vEgo, cs.speed_units, use_pedal, pedal_long_allowed,
-    long_control_allowed, real_brake_pressed, cs.di_cruise_state)
+    long_control_allowed, real_brake_pressed, cs.di_cruise_state,
+    acc_spoof_ms=getattr(cs, "preap_acc_last_spoof_ms", 0))
   # Suppress brakePressed so generic brake-disengage path doesn't kill lateral
   ret.brakePressed = False
   ret.buttonEvents = button_events
@@ -146,6 +151,7 @@ def update_preap(cs, can_parsers):
   cs.longCtrlEvent = cs.engagement.longCtrlEvent
   cs.preap_cc_cancel_needed = cs.engagement.preap_cc_cancel_needed
   cs.preap_cc_engage_needed = cs.engagement.preap_cc_engage_needed
+  cs.preap_driver_stalk_ms = cs.engagement.last_driver_stalk_ms
 
   # Comma Pedal parsing
   gas_sensor = cp_ap_party.vl.get("GAS_SENSOR", {})

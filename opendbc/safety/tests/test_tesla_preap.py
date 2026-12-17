@@ -14,6 +14,7 @@ from opendbc.safety.tests.common import CANPackerSafety
 PREAP_FLAG_ENABLE_PEDAL = 1
 PREAP_FLAG_RADAR_EMULATION = 2
 PREAP_FLAG_RADAR_BEHIND_NOSECONE = 4
+PREAP_FLAG_STALK_ACC = 8
 
 # Stalk lever positions from tesla_preap.h
 STALK_FWD_CANCEL = 1
@@ -608,6 +609,67 @@ class TestTeslaPreAPWithPedal(TeslaPreAPTestMixin, unittest.TestCase):
                                                  {"GAS_COMMAND": 100, "ENABLE": 0})
     self.assertFalse(self._tx(attack_msg),
                      "ENABLE=0 with high GAS_COMMAND must be blocked (defense-in-depth)")
+
+
+class TestTeslaPreAPStalkACC(TeslaPreAPTestMixin, unittest.TestCase):
+  """Stalk-emulated ACC: panda bounds lever, direction, and rate."""
+  __test__ = True
+
+  def setUp(self):
+    super().setUp()
+    self._setup_safety_hooks()
+    self.safety.set_timer(int(1e7))
+
+  def _setup_safety_hooks(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaPreap, PREAP_FLAG_STALK_ACC)
+    self.safety.init_tests()
+
+  def _stalk_tx(self, lever):
+    return self.packer.make_can_msg_safety("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": lever})
+
+  def _di_cruise(self, state):
+    return self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": state})
+
+  def _engage_cruise(self):
+    self._rx(self._pcm_status_msg(True))  # stalk pull: controls allowed
+    self._rx(self._di_cruise(2))          # DI cruise ENABLED
+
+  def test_steps_allowed_when_engaged(self):
+    self._engage_cruise()
+    self.assertTrue(self._tx(self._stalk_tx(32)))  # one unit down
+    self.safety.set_timer(int(1e7) + int(3e5))
+    self.assertTrue(self._tx(self._stalk_tx(16)))  # one unit up
+
+  def test_step_rate_limited(self):
+    self._engage_cruise()
+    self.assertTrue(self._tx(self._stalk_tx(32)))
+    self.assertFalse(self._tx(self._stalk_tx(32)))  # <200 ms later
+
+  def test_steps_blocked_without_flag(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaPreap, 0)
+    self.safety.init_tests()
+    self.safety.set_timer(int(1e7))
+    self._engage_cruise()
+    self.assertFalse(self._tx(self._stalk_tx(32)))
+    self.assertFalse(self._tx(self._stalk_tx(16)))  # up step while ENABLED
+
+  def test_steps_blocked_cruise_not_enabled(self):
+    self._rx(self._pcm_status_msg(True))
+    self._rx(self._di_cruise(1))  # STANDBY
+    self.assertFalse(self._tx(self._stalk_tx(32)))
+
+  def test_five_unit_detents_and_main_blocked(self):
+    self._engage_cruise()
+    for lever in (4, 8, 2):  # UP_2ND, DN_2ND, MAIN
+      self.safety.set_timer(int(1e7) + int(3e5))
+      self.assertFalse(self._tx(self._stalk_tx(lever)))
+
+  def test_cancel_always_allowed_engage_needs_controls(self):
+    self.assertTrue(self._tx(self._stalk_tx(1)))    # cancel, not engaged
+    self.assertFalse(self._tx(self._stalk_tx(16)))  # engage spoof, no controls
+    self._rx(self._pcm_status_msg(True))
+    self._rx(self._di_cruise(1))  # STANDBY: lever 16 is the engage spoof
+    self.assertTrue(self._tx(self._stalk_tx(16)))
 
 
 if __name__ == "__main__":

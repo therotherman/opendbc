@@ -8,6 +8,7 @@ from opendbc.car.tesla.preap.nap_conf import nap_conf
 PREAP_FLAG_ENABLE_PEDAL = 1
 PREAP_FLAG_RADAR_EMULATION = 2
 PREAP_FLAG_RADAR_BEHIND_NOSECONE = 4
+PREAP_FLAG_STALK_ACC = 8
 from opendbc.car.tesla.preap.constants import (
   ACCEL_PREAP_BP, ACCEL_PREAP_PROFILES,
   PEDAL_LONG_K_BP, PEDAL_LONG_KP_V, PEDAL_LONG_KI_V,
@@ -36,10 +37,12 @@ def get_preap_params(ret, fingerprint):
   # Build safety param flags for the standalone Pre-AP safety mode
   flags = 0
   use_pedal = nap_conf.use_pedal
+  # Stalk-emulated ACC: no pedal, driver opted in. Pedal takes precedence.
+  stalk_acc = (not use_pedal) and nap_conf.follow_lead_enabled
   radar_enabled = nap_conf.radar_enabled
   radar_behind_nosecone = nap_conf.radar_behind_nosecone
-  carlog.info("Pre-AP fingerprint: use_pedal=%s radar_enabled=%s behind_nosecone=%s",
-              use_pedal, radar_enabled, radar_behind_nosecone)
+  carlog.info("Pre-AP fingerprint: use_pedal=%s stalk_acc=%s radar_enabled=%s behind_nosecone=%s",
+              use_pedal, stalk_acc, radar_enabled, radar_behind_nosecone)
 
   if use_pedal:
     flags |= PREAP_FLAG_ENABLE_PEDAL
@@ -47,20 +50,24 @@ def get_preap_params(ret, fingerprint):
     flags |= PREAP_FLAG_RADAR_EMULATION
   if radar_behind_nosecone:
     flags |= PREAP_FLAG_RADAR_BEHIND_NOSECONE
+  if stalk_acc:
+    flags |= PREAP_FLAG_STALK_ACC
 
   ret.safetyConfigs = [
     get_safety_config(structs.CarParams.SafetyModel.teslaPreap, int(flags)),
   ]
   ret.radarUnavailable = not radar_enabled
   ret.steerControlType = structs.CarParams.SteerControlType.angle
-  # Only claim longitudinal control when a Comma Pedal is installed. Without
-  # the pedal NAP can't actuate throttle — stock Tesla CC handles speed via
-  # the stalk-spoof engage/cancel in carcontroller.py, so op-long would just
-  # run a planner whose output is silently discarded.
-  ret.openpilotLongitudinalControl = use_pedal
-  ret.pcmCruise = not use_pedal
+  # Longitudinal paths, mutually exclusive:
+  # - Pedal installed: planner accel -> GAS_COMMAND.
+  # - No pedal + follow-lead opt-in: planner accel -> stalk up/down steps
+  #   that move the stock cruise set speed (stalk_acc.py). The planner's
+  #   vCruise is the driver-set maximum; stock cruise does the holding.
+  # - Otherwise stock dumb cruise holds speed and planner output is unused.
+  ret.openpilotLongitudinalControl = use_pedal or stalk_acc
+  ret.pcmCruise = not (use_pedal or stalk_acc)
 
-  if use_pedal:
+  if use_pedal or stalk_acc:
     ret.longitudinalTuning.kpBP = PEDAL_LONG_K_BP
     ret.longitudinalTuning.kpV = PEDAL_LONG_KP_V
     ret.longitudinalTuning.kiBP = PEDAL_LONG_K_BP

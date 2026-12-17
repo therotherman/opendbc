@@ -78,6 +78,7 @@ void can_set_checksum(CANPacket_t *packet);
 #define PREAP_FLAG_ENABLE_PEDAL         1U
 #define PREAP_FLAG_RADAR_EMULATION      2U
 #define PREAP_FLAG_RADAR_BEHIND_NOSECONE 4U
+#define PREAP_FLAG_STALK_ACC            8U
 
 // ============================================
 // State variables
@@ -86,6 +87,9 @@ void can_set_checksum(CANPacket_t *packet);
 static bool preap_enable_pedal = false;
 static bool preap_radar_emulation = false;
 static bool preap_radar_behind_nosecone = false;
+static bool preap_stalk_acc = false;
+static int preap_di_cruise_state = 0;  // DI_cruiseState: 0 OFF 1 STANDBY 2 ENABLED
+static uint32_t preap_last_stalk_step_us = 0;
 
 static int preap_pedal_can = -1;
 
@@ -404,7 +408,8 @@ static void tesla_preap_rx_hook(const CANPacket_t *msg) {
 
   // Cruise state (DI_state: 0x368) — vehicle_moving only, engagement via stalk
   if (msg->addr == 0x368U) {
-    int cruise_state = (msg->data[1] >> 4) & 0x07U;
+    int cruise_state = (msg->data[1] >> 4) & 0x0FU;
+    preap_di_cruise_state = cruise_state;
     // Backup vehicle_moving from cruise state (standstill detection)
     if (cruise_state == 3) {
       vehicle_moving = false;
@@ -507,6 +512,38 @@ static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // Stalk spoof (0x45 STW_ACTN_RQ): bound lever values, direction, and rate.
+  // CANCEL (1) always allowed. SET_ACCEL (16) is the engage spoof, allowed
+  // only while controls are allowed; as a +1 speed step (cruise ENABLED)
+  // it additionally requires the stalk-ACC flag. DECEL (32/8) and the
+  // 5-unit UP detent (4) are speed steps: stalk-ACC flag + controls +
+  // cruise ENABLED, and the 5-unit detents are never allowed from
+  // openpilot (one-unit steps only). MAIN (2) spoof is never needed.
+  // Speed steps are rate-limited to one per 200 ms in the safety layer.
+  if (msg->addr == 0x45U) {
+    int lever = msg->data[0] & 0x3FU;
+    bool is_speed_step = (lever == 32) || (lever == 8) || (lever == 4) ||
+                         ((lever == 16) && (preap_di_cruise_state == 2));
+    if (lever == 1) {
+      // cancel: always allowed
+    } else if (lever == 16 && !is_speed_step) {
+      if (!controls_allowed) {
+        violation = true;
+      }
+    } else if (is_speed_step) {
+      uint32_t now_us = microsecond_timer_get();
+      if (!preap_stalk_acc || !controls_allowed || (preap_di_cruise_state != 2) ||
+          (lever == 8) || (lever == 4) ||
+          ((now_us - preap_last_stalk_step_us) < 200000U)) {
+        violation = true;
+      } else {
+        preap_last_stalk_step_us = now_us;
+      }
+    } else {
+      violation = true;
+    }
+  }
+
   // Pedal interceptor (0x551 GAS_COMMAND): parse ENABLE bit and GAS_COMMAND
   // value to distinguish authoritative accel commands from driver-passthrough
   // release commands.
@@ -569,6 +606,9 @@ static safety_config tesla_preap_init(uint16_t param) {
   preap_enable_pedal = GET_FLAG(param, PREAP_FLAG_ENABLE_PEDAL);
   preap_radar_emulation = GET_FLAG(param, PREAP_FLAG_RADAR_EMULATION);
   preap_radar_behind_nosecone = GET_FLAG(param, PREAP_FLAG_RADAR_BEHIND_NOSECONE);
+  preap_stalk_acc = GET_FLAG(param, PREAP_FLAG_STALK_ACC);
+  preap_di_cruise_state = 0;
+  preap_last_stalk_step_us = 0;
 
   preap_gear = 4;
   preap_gear_prev = 4;

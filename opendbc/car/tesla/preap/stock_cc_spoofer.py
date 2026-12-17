@@ -1,4 +1,4 @@
-"""Stock-CC stalk spoofer.
+"""Stock-CC stalk spoofer (engage/cancel + stalk-ACC speed steps).
 
 Translates engagement-FSM stalk intent (CS.preap_cc_cancel_needed,
 CS.preap_cc_engage_needed) into 0x45 STW_ACTN_RQ CAN frames the Tesla DI obeys.
@@ -9,6 +9,8 @@ Independent of pedal mode: runs every carcontroller tick. The pedal-control
 side and this module communicate exclusively through CarState flags so
 neither has to reach into the other's state.
 """
+import time
+
 from opendbc.car.carlog import carlog
 from opendbc.car.tesla.values import CruiseButtons
 
@@ -61,6 +63,13 @@ class StockCCSpoofer:
       if sent is not None:
         can_sends.append(sent)
         self.cancel_pending = False
+    elif getattr(CS, "preap_acc_step_button", None) is not None and frame % 10 == 0:
+      # Stalk-ACC one-unit speed step (stalk_acc.py decides, panda bounds).
+      sent = self._send(CS, tesla_can, can_bus_party, CS.preap_acc_step_button)
+      if sent is not None:
+        can_sends.append(sent)
+        CS.preap_acc_last_spoof_ms = int(time.time() * 1000)
+      CS.preap_acc_step_button = None
     elif self.cc_engage_phase == _PHASE_ENGAGING and frame % 10 == 0:
       di_state = getattr(CS, "di_cruise_state", "OFF")
       timed_out = (frame - self.cc_engage_start_frame) >= CC_ENGAGE_TIMEOUT_FRAMES
