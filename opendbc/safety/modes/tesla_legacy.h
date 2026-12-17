@@ -52,6 +52,13 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     if (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY) {
       exit_controls();
     }
+    // openpilot is not engaged during PENDING by design, so the heartbeat checks that fell in
+    // the window are not a sign of a dead openpilot. If controls are still allowed, restart the
+    // mismatch count so COMMA gets the same three checks stock gets at engagement. Controls that
+    // are already off stay off: this never re-arms them.
+    if ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_COMMA) && safety.controls_allowed) {
+      enter_controls();
+    }
   }
 
   // Cruise stalk (STW_ACTN_RQ, car side). Down edges only count starting from disengaged
