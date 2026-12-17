@@ -38,12 +38,26 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
       (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_arm_ts) >= TESLA_HW1_ARM_WINDOW_US)) {
     safety.tesla_hw1_armed = false;
   }
+  // A lone down is forgotten once the double-down window has passed. Otherwise it is
+  // remembered forever and, after the 2^32 us timestamp wrap (~71.6 min), pairs with a
+  // single later down and arms comma.
+  if (safety.tesla_hw1_down_seen &&
+      (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_last_down_ts) > TESLA_HW1_DOUBLE_DOWN_WINDOW_US)) {
+    safety.tesla_hw1_down_seen = false;
+  }
   if ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) &&
       (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_cruise_start_ts) >= TESLA_HW1_DECISION_WINDOW_US)) {
     safety.tesla_hw1_driver_mode = safety.tesla_hw1_armed ? TESLA_HW1_MODE_COMMA : TESLA_HW1_MODE_FACTORY;
     safety.tesla_hw1_armed = false;
     if (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_FACTORY) {
       exit_controls();
+    }
+    // openpilot is not engaged during PENDING by design, so the heartbeat checks that fell in
+    // the window are not a sign of a dead openpilot. If controls are still allowed, restart the
+    // mismatch count so COMMA gets the same three checks stock gets at engagement. Controls that
+    // are already off stay off: this never re-arms them.
+    if ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_COMMA) && safety.controls_allowed) {
+      enter_controls();
     }
   }
 
@@ -54,8 +68,8 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     const bool down_now = (stalk == 32U) || (stalk == 8U);  // DN_1ST, DN_2ND
     if (down_now && !safety.tesla_hw1_down_prev && !safety.tesla_autopark &&
         ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING))) {
-      if (safety.tesla_hw1_down_seen &&
-          (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_last_down_ts) <= TESLA_HW1_DOUBLE_DOWN_WINDOW_US)) {
+      // down_seen is cleared above once the window has passed, so it means "within 1 s"
+      if (safety.tesla_hw1_down_seen) {
         safety.tesla_hw1_armed = true;
         safety.tesla_hw1_arm_ts = safety_ts;
         safety.tesla_hw1_down_seen = false;
@@ -215,10 +229,6 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     uint8_t steer_control_type = msg->data[2] >> 6;
     bool steer_control_enabled = steer_control_type == 1U;  // ANGLE_CONTROL
 
-    if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_LEGACY_STEERING_PARAMS)) {
-      violation = true;
-    }
-
     bool valid_steer_control_type = (steer_control_type == 0U) ||  // NONE
                                     (steer_control_type == 1U);    // ANGLE_CONTROL
     if (!valid_steer_control_type) {
@@ -231,6 +241,17 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     }
     if (safety_setup.tesla_legacy_hw1 && ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_BLOCKED)) && steer_control_enabled) {
       violation = true;
+    }
+
+    // A frame already refused never reaches EPAS, so it must not become the rate-limit
+    // baseline for the next frame: reset the baseline to the measured angle, as any other
+    // violation does, instead of running the angle limits on it
+    if (violation) {
+      (void)steer_angle_cmd_common_checks(true, desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS.max_angle);
+    } else {
+      if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_LEGACY_STEERING_PARAMS)) {
+        violation = true;
+      }
     }
   }
 

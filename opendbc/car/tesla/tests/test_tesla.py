@@ -188,6 +188,21 @@ class TestBoschRadarStaleness(unittest.TestCase):
       fake.vl["TeslaRadarSguInfo"]["RADC_HWFail"] = 0
       assert not ri._update(fake, set()).errors.radarFault  # SGUFail/misalignment are diagnostics, never a fault here
 
+  def test_mismatched_point_halves_drop_the_point(self):
+    # A point whose A and B halves disagree (Index != Index2) is not one measurement:
+    # drop the old track instead of republishing its last position
+    ri = self._radar()
+    fake = _FakeParser()
+    msg_a, msg_b = fake.vl["RadarPoint0_A"], fake.vl["RadarPoint0_B"]
+    msg_a.update({"Index": 1, "Tracked": 1, "LongDist": 30.0, "ProbExist": 99.0})
+    msg_b["Index2"] = 1
+    assert [p.dRel for p in ri._update(fake, set()).points] == [30.0]
+    msg_a.update({"Index": 2, "LongDist": 40.0})  # A moved on, B did not
+    assert ri._update(fake, set()).points == []
+    msg_b["Index2"] = 2  # whole again: a new track
+    points = ri._update(fake, set()).points
+    assert [p.dRel for p in points] == [40.0]
+
 
 class _FakeParser:
   def __init__(self):
