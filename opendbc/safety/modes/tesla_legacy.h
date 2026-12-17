@@ -68,8 +68,8 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     const bool down_now = (stalk == 32U) || (stalk == 8U);  // DN_1ST, DN_2ND
     if (down_now && !safety.tesla_hw1_down_prev && !safety.tesla_autopark &&
         ((safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_OFF) || (safety.tesla_hw1_driver_mode == TESLA_HW1_MODE_PENDING))) {
-      if (safety.tesla_hw1_down_seen &&
-          (safety_get_ts_elapsed(safety_ts, safety.tesla_hw1_last_down_ts) <= TESLA_HW1_DOUBLE_DOWN_WINDOW_US)) {
+      // down_seen is cleared above once the window has passed, so it means "within 1 s"
+      if (safety.tesla_hw1_down_seen) {
         safety.tesla_hw1_armed = true;
         safety.tesla_hw1_arm_ts = safety_ts;
         safety.tesla_hw1_down_seen = false;
