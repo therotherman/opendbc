@@ -270,8 +270,13 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     # OFF is the stock car: both stock messages forwarded
     self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))
     self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    # Stock TACC lead-following (DAS_control) is forwarded in every driver mode
+    # without the longitudinal opt-in: decision window and late-factory blocked
+    # mode stop steering, never Tesla's speed control or AEB message.
+    for mode in (HW1_OFF, HW1_PENDING, HW1_COMMA, HW1_FACTORY, HW1_BLOCKED):
+      self._set_hw1_mode(mode)
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), mode)
     self._set_hw1_mode(HW1_COMMA)  # cancel-only TX is a comma-mode question
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1))  # stock TACC still forwarded
     self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
     self.safety.set_controls_allowed(True)
     for acc_state in range(16):
