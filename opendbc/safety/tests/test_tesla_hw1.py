@@ -581,6 +581,21 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
         self.assertTrue(self._rx(self._stalk_msg(0)))
       self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed, (first, second))
 
+  def test_hw1_held_down_is_one_press(self):
+    # the stalk reports at a steady rate while held, and pulling through the first
+    # detent into the second is still one press: only a new down edge counts
+    for frames in ((32, 32, 32), (32, 8), (8, 8, 32)):
+      self._reset_hw1()
+      for i, stalk in enumerate(frames):
+        self.safety.set_timer(i * 100_000)
+        self.assertTrue(self._rx(self._stalk_msg(stalk)))
+      self.assertTrue(self.safety.safety_a.state.tesla_hw1_down_seen, frames)
+      self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed, frames)
+      # releasing and pressing again inside the window is the second press
+      self.assertTrue(self._rx(self._stalk_msg(0)))
+      self.assertTrue(self._rx(self._stalk_msg(32)))
+      self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed, frames)
+
   def test_hw1_down_edges_only_count_in_off_and_pending(self):
     # once a mode is chosen, stalk downs (speed changes) never arm anything
     for mode in (HW1_COMMA, HW1_FACTORY, HW1_BLOCKED):
