@@ -262,6 +262,12 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
     self.assertTrue(self._tx(self._long_control_msg(10, jerk_limits=(0, 0))))
     self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(-5.5, 0))))
     self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(0, 5.5))))
+    # exact jerk bounds: jerkMin raw 344..508 (-4.912..0.008), jerkMax raw up to 83 (4.897)
+    self.assertTrue(self._tx(self._long_control_msg(10, jerk_limits=(-4.912, 4.897))))
+    self.assertTrue(self._tx(self._long_control_msg(10, jerk_limits=(0.008, 0))))
+    self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(-4.942, 0))))  # raw 343
+    self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(0.038, 0))))  # raw 509
+    self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=(0, 4.956))))  # raw 84
 
   def test_hw1_stock_cancel_only_and_forwarding(self):
     # Without LONG_CONTROL: stock DAS_control is forwarded, openpilot TX is cancel-only
@@ -457,7 +463,6 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
       self.assertTrue(self._rx(self._long_control_msg(10, aeb_event=aeb_event, bus=2)))
       self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control_HW1), aeb_event)
 
-
   def test_hw1_refused_angle_frame_keeps_baseline(self):
     # A frame refused for a reason known before the angle limits (decision window,
     # blocked, stock LKAS) never reaches EPAS, so it must not become the rate-limit
@@ -549,6 +554,74 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
       self.assertTrue(self._rx(self._pcm_status_msg(True)))
       self.assertTrue(self.safety.get_controls_allowed())
       self.assertEqual(HW1_PENDING, self._hw1_mode())
+
+  def test_hw1_arm_expires(self):
+    # A double down that cruise never follows is forgotten after exactly 10 s
+    self._reset_hw1()
+    self._hw1_down(0)
+    self._hw1_down(300_000)
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed)
+    self._hw1_idle(300_000 + 9_999_999)
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed)
+    self._hw1_idle(300_000 + 10_000_000)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed)
+    # so the next single pull is factory
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self.safety.set_timer(300_000 + 11_500_000)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=False, increment_timer=False, bus=2)))
+    self.assertEqual(HW1_FACTORY, self._hw1_mode())
+
+  def test_hw1_second_detent_counts(self):
+    # DN_2ND (8) is a down like DN_1ST (32), alone or mixed
+    for first, second in ((8, 8), (32, 8), (8, 32)):
+      self._reset_hw1()
+      for ts, stalk in ((0, first), (300_000, second)):
+        self.safety.set_timer(ts)
+        self.assertTrue(self._rx(self._stalk_msg(stalk)))
+        self.assertTrue(self._rx(self._stalk_msg(0)))
+      self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed, (first, second))
+
+  def test_hw1_down_edges_only_count_in_off_and_pending(self):
+    # once a mode is chosen, stalk downs (speed changes) never arm anything
+    for mode in (HW1_COMMA, HW1_FACTORY, HW1_BLOCKED):
+      self._reset_hw1()
+      self._set_hw1_mode(mode)
+      self._hw1_down(0)
+      self._hw1_down(300_000)
+      self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed, mode)
+      self.assertFalse(self.safety.safety_a.state.tesla_hw1_down_seen, mode)
+    # nor during Autopark, where a camera ANGLE_CONTROL frame does not pick a mode either
+    self._reset_hw1()
+    self.assertTrue(self._rx(self._long_control_msg(10, acc_state=6, bus=2)))
+    self.assertTrue(self.safety.safety_a.state.tesla_autopark)
+    self._hw1_down(0)
+    self._hw1_down(300_000)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed)
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_down_seen)
+    self.assertTrue(self._rx(self._angle_cmd_msg(0, state=True, increment_timer=False, bus=2)))
+    self.assertEqual(HW1_OFF, self._hw1_mode())
+
+  def test_hw1_cruise_off_ends_pending(self):
+    # cruise off inside the window returns to OFF and drops the arm
+    self._reset_hw1()
+    self.safety.set_timer(0)
+    self.assertTrue(self._rx(self._pcm_status_msg(True)))
+    self._hw1_down(100_000)
+    self._hw1_down(400_000)
+    self.assertEqual(HW1_PENDING, self._hw1_mode())
+    self.assertTrue(self.safety.safety_a.state.tesla_hw1_armed)
+    self.assertTrue(self._rx(self._pcm_status_msg(False)))
+    self.assertEqual(HW1_OFF, self._hw1_mode())
+    self.assertFalse(self.safety.safety_a.state.tesla_hw1_armed)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_hw1_no_das_control_in_pending_or_blocked(self):
+    for mode in (HW1_PENDING, HW1_BLOCKED):
+      self._reset_hw1()
+      self._set_hw1_mode(mode)
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=4)), mode)
+      self.assertFalse(self._tx(self._long_control_msg(10, acc_state=13)), mode)
 
   def _hw1_comma_engage(self, brake_in_window=False):
     # double down, cruise on at t=0 (PENDING, controls allowed), latch at the 1.5 s window
