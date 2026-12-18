@@ -30,6 +30,19 @@
 #define TESLA_HW1_DOUBLE_DOWN_WINDOW_US 1000000U
 #define TESLA_HW1_ARM_WINDOW_US 10000000U
 
+// BrakeMessage driverBrakeStatus has two named values (tesla_can.dbc VAL_ 522): 1 NOT_APPLIED,
+// 2 APPLIED. 0 and 3 mean the brake module has no valid value; treated as not pressed, a
+// silent brake module would read as "foot off". Upstream's HW1 port (opendbc PR #4130)
+// makes the msg invalid instead. Only the HW1 rx checks use this hook.
+static bool tesla_legacy_get_quality_flag_valid(const CANPacket_t *msg) {
+  bool valid = false;
+  if (msg->addr == 0x20aU) {
+    const uint8_t driver_brake_status = (msg->data[0] >> 2) & 0x03U;
+    valid = (driver_brake_status == 1U) || (driver_brake_status == 2U);
+  }
+  return valid;
+}
+
 static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   const bool external_panda = safety_setup.tesla_legacy_external_panda;
   const uint32_t chassis_bus = safety_setup.tesla_legacy_chassis_bus;
@@ -86,6 +99,16 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     // Vehicle speed: (0.01 * val) * KPH_TO_MS
     float speed = (float)GET_BYTES_BE(msg, 5, 2) * 0.01f * KPH_TO_MS;
     UPDATE_VEHICLE_SPEED(speed);
+  }
+
+  // 2nd vehicle speed (DI_torque2: DI_vehicleSpeed), HW1. The angle limits scale with speed, so a
+  // frozen or wrong ESP_B speed must not go unnoticed: exit controls if the drive inverter disagrees
+  // by more than 2 m/s (speed_mismatch_check). Upstream's HW1 port does the same (opendbc PR #4130).
+  if (safety_setup.tesla_legacy_hw1 && msg_matches(msg, 0x118U, 0U)) {
+    // DI_vehicleSpeed: 16|12@1+ (0.05,-25) MPH, negative in reverse
+    const uint32_t raw_di_speed = GET_BYTES_LE(msg, 2, 2) & 0xFFFU;
+    const float di_speed = (((float)raw_di_speed * 0.05f) - 25.f) * 0.44704f;  // MPH to m/s
+    speed_mismatch_check((di_speed < 0.f) ? -di_speed : di_speed);
   }
 
   // Gas pressed
@@ -409,10 +432,11 @@ static safety_config tesla_legacy_init(uint16_t param) {
       {.msg = {{0x2b9, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
       {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
       {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
-      {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
+      {.msg = {{0x20a, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},                                // BrakeMessage, status 1 or 2 only
       {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
       {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
       {.msg = {{0x045, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // STW_ACTN_RQ (rate unproven)
+      {.msg = {{0x118, 0, 6, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque2 (2nd speed; 100 Hz per PR #4130's route)
     };
     safety_setup.tesla_legacy_di_torque1_msg = 0x108U;
     if (safety_setup.tesla_legacy_longitudinal) {
@@ -439,6 +463,7 @@ static const safety_hooks tesla_legacy_hooks = {
   .rx = tesla_legacy_rx_hook,
   .tx = tesla_legacy_tx_hook,
   .fwd = tesla_legacy_fwd_hook,
+  .get_quality_flag_valid = tesla_legacy_get_quality_flag_valid,
 };
 
 #endif  // SAFETY_MODES_TESLA_LEGACY_H

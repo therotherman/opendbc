@@ -50,6 +50,11 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
   cnt_epas = 0
   cnt_angle_cmd = 0
 
+  # driverBrakeStatus 0 and 3 are unnamed in the DBC: no valid value (upstream opendbc PR #4130)
+  RX_QUALITY_FLAGS = {
+    "BrakeMessage": {"driverBrakeStatus": (1, 2)},
+  }
+
   def _get_steer_cmd_angle_max(self, speed):
     return get_max_angle_vm(max(speed, 1), self.VM, CarControllerParams)
 
@@ -136,6 +141,34 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
 
   def _accel_msg(self, accel: float):
     return self._long_control_msg(10, accel_limits=(accel, max(accel, 0)))
+
+  def _di_speed_msg(self, speed_mps):
+    # DI_torque2 DI_vehicleSpeed is in MPH, negative in reverse
+    return self.packer.make_can_msg_safety("DI_torque2", 0, {"DI_vehicleSpeed": speed_mps / 0.44704})
+
+  def test_speed_cross_check(self):
+    # the drive inverter's speed must agree with ESP_B within 2 m/s, or controls exit
+    for speed in (0., 5., 20., 35.):
+      for di_delta, keeps in ((0., True), (1.5, True), (-1.5, True), (2.5, False), (-2.5, False)):
+        di_speed = max(speed + di_delta, 0.)
+        self.safety.set_controls_allowed(True)
+        self.assertTrue(self._rx(self._speed_msg(speed)))
+        self.assertTrue(self._rx(self._di_speed_msg(di_speed)))
+        self.assertEqual(keeps, self.safety.get_controls_allowed(), (speed, di_delta))
+    # reversing: DI reports a negative speed, ESP_B its magnitude
+    self.safety.set_controls_allowed(True)
+    self._rx(self._speed_msg(3.))
+    self._rx(self._di_speed_msg(-3.))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_brake_status_without_value_is_invalid(self):
+    # 0 (no value yet) and 3 (no valid value) are not "foot off the brake": the msg fails RX
+    for status, valid in ((0, False), (1, True), (2, True), (3, False)):
+      self.safety.set_controls_allowed(True)
+      msg = self.packer.make_can_msg_safety("BrakeMessage", 0, {"driverBrakeStatus": status})
+      self.assertEqual(valid, self._rx(msg), status)
+      if not valid:
+        self.assertFalse(self.safety.get_controls_allowed(), status)
 
   def test_rx_hook(self):
     self._reset_hw1()  # OFF: a camera angle frame is stock traffic, not a mode command
@@ -535,10 +568,27 @@ class TestTeslaLegacyIgnition(common.CanIgnitionSafetyTest):
   IGNITION_COUNTER_MOD = 16
   IGNITION_BUSES = (0, 1)  # GTW_status is on bus 0 or 1 depending on the harness
 
-  def _ignition_msg(self, value, counter=None, bus=0):
-    # No GTW_statusChecksum: it is unverified against a real capture, so safety must not
-    # require it (see ignition.h). Per-bus counters are covered by the common tests.
-    return self.packer.make_can_msg_safety("GTW_status", bus, {"GTW_driveRailReq": value, "GTW_statusCounter": counter})
+  def _ignition_msg(self, value, counter=None, bus=0, checksum_delta=0):
+    # GTW_statusChecksum: address bytes plus bytes 0-6 (upstream opendbc PR #4130). The packer has no
+    # tesla_can checksum, so it is filled in here. Per-bus counters are covered by the common tests.
+    addr, dat, _ = self.packer.make_can_msg("GTW_status", bus, {"GTW_driveRailReq": value, "GTW_statusCounter": counter})
+    dat = bytearray(dat)
+    dat[7] = (0x48 + 0x03 + sum(dat[:7]) + checksum_delta) & 0xFF
+    return libsafety_py.make_CANPacket(addr, bus, bytes(dat))
+
+  def test_ignition_needs_valid_checksum(self):
+    # a 0x348 that fails GTW_statusChecksum is not read, and does not move the counter
+    for bus in self.IGNITION_BUSES:
+      self.safety.init_tests()
+      self.safety.ignition_can_hook(self._ignition_msg(1, 0, bus))
+      for delta in (1, 0x80, 0xFF):
+        self.safety.ignition_can_cnt = 1234
+        self.safety.ignition_can_hook(self._ignition_msg(1, 1, bus, checksum_delta=delta))
+        self.assertEqual(1234, self.safety.ignition_can_cnt, (bus, delta))
+        self.assertFalse(self.safety.get_ignition_can(), (bus, delta))
+      # the next valid frame still follows the last valid counter (0), so counter 1 is read
+      self.safety.ignition_can_hook(self._ignition_msg(1, 1, bus))
+      self.assertTrue(self.safety.get_ignition_can(), bus)
 
 
 if __name__ == "__main__":

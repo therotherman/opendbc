@@ -106,18 +106,32 @@ void ignition_can_hook(const CANPacket_t *msg) {
   }
 
   // Tesla Model S/X (legacy) exception, GTW_status is on bus 0 or 1 depending on the harness,
-  // so each bus keeps its own counter. No checksum check: GTW_statusChecksum is not verified
-  // against a real HW1/HW2/HW3 capture yet, and a wrong formula would mean no ignition at all.
+  // so each bus keeps its own counter. The checksum is checked on HW1 evidence only (see below):
+  // on a car whose gateway uses another formula, CAN ignition would never turn on (the device
+  // stays offroad), which is the first thing to check parked after flashing.
   if (msg_matches(msg, 0x348U, 0U, 8U) || msg_matches(msg, 0x348U, 1U, 8U)) {
     uint8_t counter = msg->data[6] & 0xFU;
 
-    if ((prev_counter_tesla_legacy[msg->bus] != IGNITION_NO_COUNTER) &&
+    // GTW_statusChecksum (byte 7): the Tesla checksum, address bytes plus bytes 0-6. Every car's
+    // ignition hook sees every msg, so a non-Tesla 0x348 with a following counter could otherwise
+    // set ignition. Formula from upstream's HW1 port (opendbc PR #4130), checked there on a real
+    // Model S HW1 route; layout matches tesla_can.dbc (checksum 63|8, counter 51|4).
+    uint32_t checksum = 0x48U + 0x03U;
+    for (int i = 0; i < 7; i++) {
+      checksum += msg->data[i];
+    }
+    const bool checksum_valid = (checksum & 0xFFU) == msg->data[7];
+
+    if (checksum_valid && (prev_counter_tesla_legacy[msg->bus] != IGNITION_NO_COUNTER) &&
         (counter == ((prev_counter_tesla_legacy[msg->bus] + 1U) % 16U))) {
       // GTW_status->GTW_driveRailReq
       ignition_can = GET_BIT(msg, 0U);
       ignition_can_cnt = 0U;
     }
-    prev_counter_tesla_legacy[msg->bus] = counter;
+    // a frame failing its checksum is not a frame from the gateway: it doesn't move the counter either
+    if (checksum_valid) {
+      prev_counter_tesla_legacy[msg->bus] = counter;
+    }
   }
 }
 
