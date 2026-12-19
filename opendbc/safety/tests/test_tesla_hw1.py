@@ -149,8 +149,9 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
   def test_speed_cross_check(self):
     # the drive inverter's speed must agree with ESP_B within 2 m/s, or controls exit
     for speed in (0., 5., 20., 35.):
-      for di_delta, keeps in ((0., True), (1.5, True), (-1.5, True), (2.5, False), (-2.5, False)):
+      for di_delta in (0., 1.5, -1.5, 2.5, -2.5):
         di_speed = max(speed + di_delta, 0.)
+        keeps = abs(di_speed - speed) < 2.
         self.safety.set_controls_allowed(True)
         self.assertTrue(self._rx(self._speed_msg(speed)))
         self.assertTrue(self._rx(self._di_speed_msg(di_speed)))
