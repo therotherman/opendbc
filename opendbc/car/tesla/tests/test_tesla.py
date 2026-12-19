@@ -198,7 +198,7 @@ class TestBoschRadarStaleness(unittest.TestCase):
     msg_b["Index2"] = 1
     assert [p.dRel for p in ri._update(fake, set()).points] == [30.0]
     msg_a.update({"Index": 2, "LongDist": 40.0})  # A moved on, B did not
-    assert ri._update(fake, set()).points == []
+    assert len(ri._update(fake, set()).points) == 0
     msg_b["Index2"] = 2  # whole again: a new track
     points = ri._update(fake, set()).points
     assert [p.dRel for p in points] == [40.0]
