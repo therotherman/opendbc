@@ -13,6 +13,7 @@
 #include "opendbc/safety/modes/defaults.h"
 #include "opendbc/safety/modes/honda.h"
 #include "opendbc/safety/modes/toyota.h"
+#include "opendbc/safety/modes/tesla_preap.h"
 #include "opendbc/safety/modes/tesla.h"
 #include "opendbc/safety/modes/gm.h"
 #include "opendbc/safety/modes/ford.h"
@@ -21,7 +22,6 @@
 #include "opendbc/safety/modes/chrysler_cusw.h"
 #include "opendbc/safety/modes/rivian.h"
 #include "opendbc/safety/modes/mg.h"
-#include "opendbc/safety/modes/tesla_preap.h"
 #include "opendbc/safety/modes/subaru.h"
 #include "opendbc/safety/modes/subaru_preglobal.h"
 #include "opendbc/safety/modes/mazda.h"
@@ -75,6 +75,10 @@ SafetyCopy safety_a = {.setup = {.current_hooks = &nooutput_hooks}};
 SafetyCopy safety_b = {.setup = {.current_hooks = &nooutput_hooks}};
 SafetyCopy *current_copy = &safety_a;
 bool safety_redundancy_fault = false;
+
+bool safety_is_primary_copy(void) {
+  return current_copy == &safety_a;
+}
 
 static void generic_rx_checks(void);
 static void stock_ecu_check(bool stock_ecu_detected);
@@ -196,6 +200,13 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
 
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
+
+  // Modes that must see all traffic (e.g. tesla pre-AP gateway emulation).
+  // Runs in both copies so state stays identical; side effects such as
+  // can_send must be gated on safety_is_primary_copy() by the mode.
+  if (safety_setup.current_hooks->rx_all != NULL) {
+    safety_setup.current_hooks->rx_all(msg);
+  }
 
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.
@@ -358,7 +369,6 @@ static const safety_hook_config safety_hook_registry[] = {
   {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
 #ifdef ALLOW_DEBUG
   {SAFETY_MG, &mg_hooks},
-  {SAFETY_TESLA_PREAP, &tesla_preap_hooks},
   {SAFETY_CHRYSLER_CUSW, &chrysler_cusw_hooks},
   {SAFETY_PSA, &psa_hooks},
   {SAFETY_BYD, &byd_hooks},

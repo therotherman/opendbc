@@ -1,8 +1,18 @@
 import struct
-import crcmod
 from ctypes import create_string_buffer
-from opendbc.car.tesla.teslacan_legacy import TeslaCANRaven
 from opendbc.car.tesla.values import CANBUS
+
+
+def _crc8_1d(data):
+  # CRC-8 poly 0x1D, init 0x00, xorout 0xFF (STW_ACTN_RQ CRC_STW_ACTN_RQ).
+  # Equivalent to crcmod.mkCrcFun(0x11d, initCrc=0x00, rev=False, xorOut=0xff),
+  # inlined so opendbc does not need the crcmod dependency.
+  crc = 0
+  for byte in data:
+    crc ^= byte
+    for _ in range(8):
+      crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+  return crc ^ 0xFF
 
 # Comma Pedal protocol constants
 PEDAL_M1 = 0.050796813    # Primary scaling factor
@@ -40,14 +50,30 @@ _STW_DEFAULTS = {
 }
 
 
-class TeslaCANPreAP(TeslaCANRaven):
+class TeslaCANPreAP:
   def __init__(self, packers):
-    super().__init__(packers)
+    self.packers = packers
     self.pedal_can_bus = 2
     # Pedal firmware watchdog requires consecutive counter values
     self.pedal_idx = 0
-    # STW_ACTN_RQ uses CRC-8 (poly 0x1D), not the byte-sum checksum
-    self.stw_crc = crcmod.mkCrcFun(0x11d, initCrc=0x00, rev=False, xorOut=0xff)
+
+  @staticmethod
+  def checksum(msg_id, dat):
+    # Tesla byte-sum checksum: address bytes + data bytes, truncated to 8 bits
+    ret = (msg_id & 0xFF) + ((msg_id >> 8) & 0xFF)
+    ret += sum(dat)
+    return ret & 0xFF
+
+  def create_steering_control(self, counter, angle, enabled):
+    values = {
+      "DAS_steeringControlCounter": counter,
+      "DAS_steeringAngleRequest": -angle,
+      "DAS_steeringHapticRequest": 0,
+      "DAS_steeringControlType": 1 if enabled else 0,
+    }
+    data = self.packers[CANBUS.party].make_can_msg("DAS_steeringControl", CANBUS.party, values)[1]
+    values["DAS_steeringControlChecksum"] = self.checksum(0x488, data[:3])
+    return self.packers[CANBUS.party].make_can_msg("DAS_steeringControl", CANBUS.party, values)
 
   @staticmethod
   def pedal_checksum(msg_id, dat):
@@ -100,5 +126,5 @@ class TeslaCANPreAP(TeslaCANRaven):
       values.update(_STW_DEFAULTS)
 
     data = self.packers[CANBUS.party].make_can_msg("STW_ACTN_RQ", bus, values)[1]
-    values["CRC_STW_ACTN_RQ"] = self.stw_crc(data[:7])
+    values["CRC_STW_ACTN_RQ"] = _crc8_1d(data[:7])
     return self.packers[CANBUS.party].make_can_msg("STW_ACTN_RQ", bus, values)

@@ -4,7 +4,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.tesla.preap.nap_conf import nap_conf, PEDAL_DI_MIN, PEDAL_DI_ZERO
 from opendbc.car.tesla.preap.interface import get_preap_accel_limits
-from opendbc.car.tesla.pedal.controller import get_zero_torque
+from opendbc.car.tesla.preap.pedal_controller import get_zero_torque
 from opendbc.car.tesla.preap.virtual_das import VirtualDAS
 from opendbc.car.tesla.preap.teslacan import TeslaCANPreAP
 from opendbc.car.tesla.values import CANBUS, CruiseButtons

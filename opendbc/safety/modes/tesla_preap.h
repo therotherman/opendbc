@@ -1,55 +1,43 @@
-#pragma once
+#ifndef SAFETY_MODES_TESLA_PREAP_H
+#define SAFETY_MODES_TESLA_PREAP_H
 
-// ============================================
-// SAFETY_TESLA_PREAP — Pre-Autopilot Tesla Model S (2012-2014)
-// ============================================
+// Pre-Autopilot Tesla Model S (2012-2014), selected by SAFETY_TESLA param
+// flag 32 (TESLA_FLAG_PREAP) so no new SafetyModel enum value is needed.
+// Prior art / credit: Tinkla (Boggyver), NotAutopilot, and BogPilot's
+// bogpilot-1.0-testing pre-AP port. This implementation was written and
+// verified independently against the 1.0 safety framework; see
+// PREAP-1.0-PORT.md for what was adopted vs kept.
 //
-// Standalone safety mode for Pre-AP Tesla Model S. These cars have NO
-// Autopilot ECU, NO harness relay, and a different EPAS/CAN layout than
-// HW1+ Teslas. This is the spiritual successor to Tinkla (Boggyver's
-// Pre-AP openpilot fork, tesla_unity_betaC3 branch).
+// Standalone safety mode for Pre-AP Model S: no Autopilot ECU, no harness
+// relay, panda connects directly to the car's CAN bus (party bus 0, optional
+// Bosch radar on bus 1, optional comma pedal interceptor on bus 0 or 2).
+// Successor to the Tinkla/NotAutopilot pre-AP safety code.
 //
-// WHY check_relay=false AND disable_static_blocking=true:
+// check_relay=false / disable_static_blocking=true on TX messages: there is
+// no relay and no stock ECU to detect, so relay-malfunction detection would
+// permanently block all TX. Forwarding (0<->2) is blocked in the fwd hook.
 //
-//   Pre-AP has no harness relay hardware. Standard openpilot uses a relay
-//   on the harness to switch between stock AP ECU and openpilot — when
-//   openpilot is not active, the relay routes CAN to the stock ECU. On
-//   Pre-AP there is no AP ECU and no relay; the panda connects directly
-//   to the car's CAN bus. Setting check_relay=true would cause the panda
-//   to falsely detect a "relay malfunction" and block ALL TX permanently.
-//   disable_static_blocking=true is required for the same reason — without
-//   a relay, the panda's static blocking logic (which assumes relay state)
-//   would incorrectly block messages.
+// All mutable state lives in SafetyState/SafetySetup (the dual A/B copies);
+// there are no writable file-scope globals (see tests/test_globals.py).
+// controls_allowed is only written via enter_controls()/exit_controls().
 //
-//   Tinkla handled this identically via generic_rx_checks(false) in the
-//   older panda API, with the comment "PreAP has no relay" (safety_tesla.h
-//   line 1071, tesla_unity_betaC3 branch). The modern API added check_relay
-//   and disable_static_blocking with restrictive defaults, so we explicitly
-//   set them to get the same behavior Tinkla had implicitly.
+// GTW radar emulation (rx_all): the Bosch radar expects gateway-translated
+// frames on bus 1. rx_all sees every RX frame, re-addresses/patches a fixed
+// table of bus-0 frames and transmits them on bus 1 with skip_tx_hook=true.
+// That bypass is gated, never ungated: it only fires when ALL of these hold:
+//   - PREAP_FLAG_RADAR_EMULATION safety param flag is set,
+//   - ignition is on (GTW_status 0x348 GTW_driveRailReq, counter-validated),
+//   - no relay malfunction,
+//   - source is bus 0, address+length exactly match the fixed table,
+//   - destination is the fixed bus-1 address from the same table.
+// The decision is computed in both safety copies (state stays identical);
+// the actual can_send only happens in the primary copy so frames are not
+// transmitted twice.
 //
-// WHY ignore_checksum=true AND ignore_counter=true on RX:
-//
-//   Pre-AP EPAS firmware uses a byte-sum checksum, but the exact algorithm
-//   has not been fully verified against all firmware versions. A checksum
-//   mismatch caused a silent 21-second steering dropout during testing.
-//   Tinkla's RX checks also had no checksum/counter validation (frequency
-//   set to 0 for all messages). Once the checksum algorithm is verified
-//   across all Pre-AP EPAS firmware versions, these can be re-enabled.
-//
-// ALL ACTUAL SAFETY CHECKS REMAIN FULLY ACTIVE:
-//   - Steering angle + rate limits via steer_angle_cmd_checks_vm()
-//   - controls_allowed gating on all TX
-//   - Disengage on hands-on override (level >= 3)
-//   - Disengage on EPAS error codes 6-9
-//   - Disengage on door open, gear out of Drive
-//   - Disengage on stalk cancel (with 600ms echo filter)
-//   - AEB events blocked from openpilot
-//   - EPB_epasControl mode validation
-//   - Pedal TX gated by PREAP_FLAG_ENABLE_PEDAL + get_longitudinal_allowed()
-//
-// Completely independent from tesla_legacy.h — has its own hooks struct,
-// counter/checksum functions, init, RX/TX/fwd hooks, and GTW emulation.
-// Registered as SAFETY_TESLA_PREAP in declarations.h.
+// RX checksum/counter: EPAS_sysStatus (0x370) checksum+counter are enforced.
+// Other RX messages still ignore checksum/counter (algorithms not verified
+// across pre-AP firmware; do not invent them). Verify 0x370 on-car: if a
+// firmware variant's checksum differs, controls will exit on EPAS frames.
 
 #include "opendbc/safety/declarations.h"
 
@@ -59,542 +47,519 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
 void can_set_checksum(CANPacket_t *packet);
 #endif
 
-// ============================================
-// Byte manipulation macros
-// ============================================
+// Safety param flags (match opendbc/car/tesla/preap/interface.py)
+#define TESLA_FLAG_PREAP                  32U
+#define PREAP_FLAG_ENABLE_PEDAL           1U
+#define PREAP_FLAG_RADAR_EMULATION        2U
+#define PREAP_FLAG_RADAR_BEHIND_NOSECONE  4U
+#define PREAP_FLAG_STALK_ACC              8U
 
-#define PREAP_GET_BYTES_04(msg) ((msg)->data[0] | ((msg)->data[1] << 8) | ((msg)->data[2] << 16) | ((msg)->data[3] << 24))
-#define PREAP_GET_BYTES_48(msg) ((msg)->data[4] | ((msg)->data[5] << 8) | ((msg)->data[6] << 16) | ((msg)->data[7] << 24))
-#define PREAP_WORD_TO_BYTES(dst8, src32) 0[dst8] = ((src32) & 0xFFU); 1[dst8] = (((src32) >> 8U) & 0xFFU); 2[dst8] = (((src32) >> 16U) & 0xFFU); 3[dst8] = (((src32) >> 24U) & 0xFFU)
-
-// ============================================
-// Safety param flags
-// ============================================
-// Longitudinal is gated by PREAP_FLAG_ENABLE_PEDAL + get_longitudinal_allowed().
-// There is no separate LONG_CONTROL flag — the framework's get_longitudinal_allowed()
-// is a derived check (controls_allowed && !gas_pressed_prev), not a settable flag.
-// This matches how tesla.h, honda.h, and hyundai.h handle longitudinal gating.
-
-#define PREAP_FLAG_ENABLE_PEDAL         1U
-#define PREAP_FLAG_RADAR_EMULATION      2U
-#define PREAP_FLAG_RADAR_BEHIND_NOSECONE 4U
-#define PREAP_FLAG_STALK_ACC            8U
-
-// ============================================
-// State variables
-// ============================================
-
-static bool preap_enable_pedal = false;
-static bool preap_radar_emulation = false;
-static bool preap_radar_behind_nosecone = false;
-static bool preap_stalk_acc = false;
-static int preap_di_cruise_state = 0;  // DI_cruiseState: 0 OFF 1 STANDBY 2 ENABLED
-static uint32_t preap_last_stalk_step_us = 0;
-
-static int preap_pedal_can = -1;
-
-// Gear and door checks
-static int preap_gear = 4;        // init to Drive to avoid false disables on startup
-static int preap_gear_prev = 4;
-static bool preap_doors_open = false;
-
-// Stalk echo filter
-static uint32_t preap_last_stalk_engage_us = 0;
 #define PREAP_CANCEL_ECHO_WINDOW_US 600000U  // 600ms
+#define PREAP_GEAR_FRESH_US         500000U  // engage needs Drive seen within 500ms
+#define PREAP_GEAR_DRIVE            4         // DI_gear DI_GEAR_D
+#define PREAP_GEAR_INVALID          0         // DI_gear DI_GEAR_INVALID (init: unknown, not Drive)
 
-// Radar emulation state
-static int preap_radar_status = 0;
-static uint32_t preap_last_radar_signal = 0;
-static int preap_radar_epas_type = 0;
-static int preap_radar_position = 0;
+// Read 4 bytes little-endian, zero-filling past the actual frame length so
+// short frames (e.g. ESP_115h, 6 bytes) never read stale buffer bytes.
+static uint32_t preap_get_bytes_le(const CANPacket_t *msg, int start) {
+  uint32_t ret = 0U;
+  const int len = (int)GET_LEN(msg);
+  for (int i = 0; i < 4; i++) {
+    if ((start + i) < len) {
+      ret |= ((uint32_t)msg->data[start + i]) << ((uint32_t)i * 8U);
+    }
+  }
+  return ret;
+}
+
+static void preap_word_to_bytes(uint8_t *dst, uint32_t src) {
+  dst[0] = (uint8_t)(src & 0xFFU);
+  dst[1] = (uint8_t)((src >> 8U) & 0xFFU);
+  dst[2] = (uint8_t)((src >> 16U) & 0xFFU);
+  dst[3] = (uint8_t)((src >> 24U) & 0xFFU);
+}
 
 // ============================================
-// Checksum and counter (for EPAS validation)
+// Checksum and counter
 // ============================================
 
 static uint8_t tesla_preap_get_counter(const CANPacket_t *msg) {
+  uint8_t counter = 0U;
   if (msg->addr == 0x370U) {
-    return msg->data[6] & 0x0FU;  // EPAS_sysStatusCounter
+    counter = msg->data[6] & 0x0FU;  // EPAS_sysStatusCounter
   }
-  return 0U;
+  return counter;
 }
 
 static uint32_t tesla_preap_get_checksum(const CANPacket_t *msg) {
+  uint32_t checksum = 0U;
   if (msg->addr == 0x370U) {
-    return msg->data[7];  // EPAS_sysStatusChecksum at byte 7
+    checksum = msg->data[7];  // EPAS_sysStatusChecksum
+  } else if (msg->addr == 0x488U) {
+    checksum = msg->data[3];  // DAS_steeringControlChecksum
   }
-  if (msg->addr == 0x488U) {
-    return msg->data[3];  // DAS_steeringControlChecksum at byte 3
-  }
-  return 0U;
+  return checksum;
 }
 
 static uint32_t tesla_preap_compute_checksum(const CANPacket_t *msg) {
-  // Tesla byte-sum checksum: sum of address bytes + all data bytes except checksum byte
+  // Tesla byte-sum checksum: address bytes + all data bytes except checksum byte
   int checksum_byte = -1;
   if (msg->addr == 0x370U) {
     checksum_byte = 7;
   } else if (msg->addr == 0x488U) {
     checksum_byte = 3;
   }
-  if (checksum_byte == -1) {
-    return 0U;
-  }
-
-  uint8_t chksum = (uint8_t)(msg->addr & 0xFFU) + (uint8_t)((msg->addr >> 8) & 0xFFU);
-  int len = GET_LEN(msg);
-  for (int i = 0; i < len; i++) {
-    if (i != checksum_byte) {
-      chksum += msg->data[i];
+  uint32_t chksum = 0U;
+  if (checksum_byte != -1) {
+    chksum = (uint32_t)(msg->addr & 0xFFU) + (uint32_t)((msg->addr >> 8U) & 0xFFU);
+    const int len = (int)GET_LEN(msg);
+    for (int i = 0; i < len; i++) {
+      if (i != checksum_byte) {
+        chksum += msg->data[i];
+      }
     }
+    chksum &= 0xFFU;
   }
   return chksum;
 }
 
-// CRC-8 lookup table (polynomial 0x1D) for steering angle re-addressing
-static const int preap_crc_lookup[256] = {
-  0x00, 0x1D, 0x3A, 0x27, 0x74, 0x69, 0x4E, 0x53, 0xE8, 0xF5, 0xD2, 0xCF, 0x9C, 0x81, 0xA6, 0xBB,
-  0xCD, 0xD0, 0xF7, 0xEA, 0xB9, 0xA4, 0x83, 0x9E, 0x25, 0x38, 0x1F, 0x02, 0x51, 0x4C, 0x6B, 0x76,
-  0x87, 0x9A, 0xBD, 0xA0, 0xF3, 0xEE, 0xC9, 0xD4, 0x6F, 0x72, 0x55, 0x48, 0x1B, 0x06, 0x21, 0x3C,
-  0x4A, 0x57, 0x70, 0x6D, 0x3E, 0x23, 0x04, 0x19, 0xA2, 0xBF, 0x98, 0x85, 0xD6, 0xCB, 0xEC, 0xF1,
-  0x13, 0x0E, 0x29, 0x34, 0x67, 0x7A, 0x5D, 0x40, 0xFB, 0xE6, 0xC1, 0xDC, 0x8F, 0x92, 0xB5, 0xA8,
-  0xDE, 0xC3, 0xE4, 0xF9, 0xAA, 0xB7, 0x90, 0x8D, 0x36, 0x2B, 0x0C, 0x11, 0x42, 0x5F, 0x78, 0x65,
-  0x94, 0x89, 0xAE, 0xB3, 0xE0, 0xFD, 0xDA, 0xC7, 0x7C, 0x61, 0x46, 0x5B, 0x08, 0x15, 0x32, 0x2F,
-  0x59, 0x44, 0x63, 0x7E, 0x2D, 0x30, 0x17, 0x0A, 0xB1, 0xAC, 0x8B, 0x96, 0xC5, 0xD8, 0xFF, 0xE2,
-  0x26, 0x3B, 0x1C, 0x01, 0x52, 0x4F, 0x68, 0x75, 0xCE, 0xD3, 0xF4, 0xE9, 0xBA, 0xA7, 0x80, 0x9D,
-  0xEB, 0xF6, 0xD1, 0xCC, 0x9F, 0x82, 0xA5, 0xB8, 0x03, 0x1E, 0x39, 0x24, 0x77, 0x6A, 0x4D, 0x50,
-  0xA1, 0xBC, 0x9B, 0x86, 0xD5, 0xC8, 0xEF, 0xF2, 0x49, 0x54, 0x73, 0x6E, 0x3D, 0x20, 0x07, 0x1A,
-  0x6C, 0x71, 0x56, 0x4B, 0x18, 0x05, 0x22, 0x3F, 0x84, 0x99, 0xBE, 0xA3, 0xF0, 0xED, 0xCA, 0xD7,
-  0x35, 0x28, 0x0F, 0x12, 0x41, 0x5C, 0x7B, 0x66, 0xDD, 0xC0, 0xE7, 0xFA, 0xA9, 0xB4, 0x93, 0x8E,
-  0xF8, 0xE5, 0xC2, 0xDF, 0x8C, 0x91, 0xB6, 0xAB, 0x10, 0x0D, 0x2A, 0x37, 0x64, 0x79, 0x5E, 0x43,
-  0xB2, 0xAF, 0x88, 0x95, 0xC6, 0xDB, 0xFC, 0xE1, 0x5A, 0x47, 0x60, 0x7D, 0x2E, 0x33, 0x14, 0x09,
-  0x7F, 0x62, 0x45, 0x58, 0x0B, 0x16, 0x31, 0x2C, 0x97, 0x8A, 0xAD, 0xB0, 0xE3, 0xFE, 0xD9, 0xC4
-};
-
+// CRC-8 (poly 0x1D, init 0xFF, xorout 0xFF) for steering angle re-addressing
 static int preap_compute_crc8(uint32_t lo, uint32_t hi, int msg_len) {
-  int crc = 0xFF;
+  uint8_t crc = 0xFFU;
   for (int x = 0; x < msg_len; x++) {
-    int v = (x <= 3) ? ((lo >> (x * 8)) & 0xFF) : ((hi >> ((x - 4) * 8)) & 0xFF);
-    crc = preap_crc_lookup[crc ^ v];
+    const uint8_t v = (x <= 3) ? (uint8_t)((lo >> (x * 8)) & 0xFFU) : (uint8_t)((hi >> ((x - 4) * 8)) & 0xFFU);
+    crc = crc8_update(crc, v, 0x1DU);
   }
-  return crc ^ 0xFF;
-}
-
-// ============================================
-// GTW Emulation helpers
-// ============================================
-
-static void preap_radar_readdr(const CANPacket_t *src, uint16_t new_addr) {
-#if defined(STM32H7) || defined(STM32F4)
-  CANPacket_t pkt;
-  pkt.returned = 0U;
-  pkt.rejected = 0U;
-  pkt.extended = src->extended;
-  pkt.bus = 1;
-  pkt.addr = new_addr;
-  pkt.data_len_code = src->data_len_code;
-  for (int i = 0; i < GET_LEN(src); i++) {
-    pkt.data[i] = src->data[i];
-  }
-  can_set_checksum(&pkt);
-  can_send(&pkt, 1, true);
-#else
-  (void)src;
-  (void)new_addr;
-#endif
+  return (int)(crc ^ 0xFFU);
 }
 
 static uint8_t preap_byte_sum_checksum(const CANPacket_t *pkt) {
-  uint8_t chksum = (uint8_t)(pkt->addr & 0xFFU) + (uint8_t)((pkt->addr >> 8) & 0xFFU);
-  int len = GET_LEN(pkt);
+  uint32_t chksum = (uint32_t)(pkt->addr & 0xFFU) + (uint32_t)((pkt->addr >> 8U) & 0xFFU);
+  const int len = (int)GET_LEN(pkt);
   for (int i = 0; i < (len - 1); i++) {
     chksum += pkt->data[i];
   }
-  return chksum;
+  return (uint8_t)(chksum & 0xFFU);
 }
 
 // ============================================
-// GTW Emulation: CAN0 → CAN1 for Bosch radar
+// GTW emulation (rx_all)
 // ============================================
 
-static void tesla_preap_gtw_emulation(const CANPacket_t *to_fwd) {
-  int bus_num = GET_BUS(to_fwd);
-  int addr = GET_ADDR(to_fwd);
-
-  if (bus_num == 0 && preap_radar_emulation) {
-    // Group A: Simple re-addresses
-    switch (addr) {
-      case 0x45:   preap_radar_readdr(to_fwd, 0x219); break;  // STW_ACTN_RQ
-      case 0x108:  preap_radar_readdr(to_fwd, 0x109); break;  // DI_torque1
-      case 0x145:  preap_radar_readdr(to_fwd, 0x149); break;  // ESP_145h
-      case 0x20A:  preap_radar_readdr(to_fwd, 0x159); break;  // BrakeMessage -> ESP_C
-      case 0x308:  preap_radar_readdr(to_fwd, 0x209); break;  // GTW_odo
-      case 0x30A:  preap_radar_readdr(to_fwd, 0x2D9); break;  // BC_status
-      case 0x405:  preap_radar_readdr(to_fwd, 0x2B9); break;  // VIP_405HS
-      default: break;
-    }
-
-    // Group B: GTW_carConfig (0x398) → 0x2A9 with bitfield patching
-    if (addr == 0x398) {
-      CANPacket_t pkt = {.returned = 0U, .rejected = 0U, .extended = to_fwd->extended,
-                         .bus = 1, .addr = 0x2A9, .data_len_code = to_fwd->data_len_code};
-      uint32_t lo = PREAP_GET_BYTES_04(to_fwd);
-      uint32_t hi = PREAP_GET_BYTES_48(to_fwd);
-      lo = (lo & 0xFFFFF33F) | 0x100 | 0x440;  // country=US, radar_type=Bosch
-      hi = (hi & 0xCFFF0F0F) | 0x10000000 | (preap_radar_position << 4) | (preap_radar_epas_type << 12);
-      PREAP_WORD_TO_BYTES(&pkt.data[0], lo);
-      PREAP_WORD_TO_BYTES(&pkt.data[4], hi);
-      pkt.data[7] = preap_byte_sum_checksum(&pkt);
+// Transmit one gateway frame on bus 1. Both copies record the decision;
+// only the primary copy actually sends (skip_tx_hook is gated by the caller).
+static void preap_gtw_send(CANPacket_t *pkt) {
+  safety.tesla_preap_gtw_tx_count += 1U;
+  safety.tesla_preap_gtw_last_addr = pkt->addr;
 #if defined(STM32H7) || defined(STM32F4)
-      can_set_checksum(&pkt);
-      can_send(&pkt, 1, true);
-#endif
-    }
-
-    // Group B: STW_ANGLHP_STAT (0x0E) → 0x199 with SNA replacement
-    if (addr == 0x0E) {
-      CANPacket_t pkt = {.returned = 0U, .rejected = 0U, .extended = to_fwd->extended,
-                         .bus = 1, .addr = 0x199, .data_len_code = to_fwd->data_len_code};
-      uint32_t lo = PREAP_GET_BYTES_04(to_fwd);
-      uint32_t hi = PREAP_GET_BYTES_48(to_fwd);
-      if (((lo >> 16) & 0xFF3F) == 0xFF3F) {
-        lo = (lo & 0x00C0FFFF) | (0x0020 << 16);
-        hi = (hi & 0x00FFFFF0) | 0x00000004;  // force DELPHI sensor ID
-        int crc = preap_compute_crc8(lo, hi, 7);
-        hi = hi | ((uint32_t)crc << 24);
-      }
-      PREAP_WORD_TO_BYTES(&pkt.data[0], lo);
-      PREAP_WORD_TO_BYTES(&pkt.data[4], hi);
-#if defined(STM32H7) || defined(STM32F4)
-      can_set_checksum(&pkt);
-      can_send(&pkt, 1, true);
-#endif
-    }
-
-    // Group C: ESP_115h (0x115) → 0x129 + synthetic DI_espControl (0x1A9)
-    if (addr == 0x115) {
-      preap_radar_readdr(to_fwd, 0x129);
-      uint32_t hi_src = PREAP_GET_BYTES_48(to_fwd);
-      int counter = ((hi_src & 0xF0) >> 4) & 0x0F;
-      uint32_t syn_lo = 0x000C0000U | ((uint32_t)counter << 28);
-      int cksm = (0x38 + 0x0C + (counter << 4)) & 0xFF;
-      CANPacket_t pkt = {.returned = 0U, .rejected = 0U, .extended = 0,
-                         .bus = 1, .addr = 0x1A9, .data_len_code = 5};
-      PREAP_WORD_TO_BYTES(&pkt.data[0], syn_lo);
-      PREAP_WORD_TO_BYTES(&pkt.data[4], (uint32_t)cksm);
-#if defined(STM32H7) || defined(STM32F4)
-      can_set_checksum(&pkt);
-      can_send(&pkt, 1, true);
-#endif
-    }
-
-    // Group C: DI_torque2 (0x118) → 0x119 + synthetic ESP_wheelSpeeds (0x169)
-    if (addr == 0x118) {
-      preap_radar_readdr(to_fwd, 0x119);
-      uint32_t lo = PREAP_GET_BYTES_04(to_fwd);
-      int ws_counter = PREAP_GET_BYTES_48(to_fwd) & 0x0F;
-      int raw_speed = (int)((0xFFF0000U & lo) >> 16);
-      int speed;
-      if (raw_speed == 0xFFF) {
-        speed = 0x1FFF;
-      } else {
-        int mph_x100 = raw_speed * 5 - 2500;
-        int kph_x100 = mph_x100 * 1609 / 1000;
-        speed = (kph_x100 < 0) ? 0 : ((kph_x100 / 4) & 0x1FFF);
-      }
-      uint32_t ws_lo = (uint32_t)(speed | (speed << 13) | (speed << 26));
-      uint32_t ws_hi = (uint32_t)((speed >> 6) | (speed << 7) | (ws_counter << 20)) & 0x00FFFFFFU;
-      int ws_cksm = 0x76;
-      ws_cksm = (ws_cksm + (int)(ws_lo & 0xFF) + (int)((ws_lo >> 8) & 0xFF) + (int)((ws_lo >> 16) & 0xFF) + (int)((ws_lo >> 24) & 0xFF)) & 0xFF;
-      ws_cksm = (ws_cksm + (int)(ws_hi & 0xFF) + (int)((ws_hi >> 8) & 0xFF) + (int)((ws_hi >> 16) & 0xFF)) & 0xFF;
-      ws_hi = ws_hi | ((uint32_t)ws_cksm << 24);
-      CANPacket_t pkt = {.returned = 0U, .rejected = 0U, .extended = 0,
-                         .bus = 1, .addr = 0x169, .data_len_code = 8};
-      PREAP_WORD_TO_BYTES(&pkt.data[0], ws_lo);
-      PREAP_WORD_TO_BYTES(&pkt.data[4], ws_hi);
-#if defined(STM32H7) || defined(STM32F4)
-      can_set_checksum(&pkt);
-      can_send(&pkt, 1, true);
-#endif
-    }
+  if (safety_is_primary_copy()) {
+    can_set_checksum(pkt);
+    can_send(pkt, 1U, true);
   }
-
-  // Radar status tracking (CAN1 → informational only)
-  if (bus_num == 1 && preap_radar_emulation) {
-    if (addr == 0x631 && preap_radar_status == 0) {
-      preap_radar_status = 1;
-      preap_last_radar_signal = microsecond_timer_get();
-    }
-    if (addr == 0x300 && preap_radar_status == 1) {
-      preap_radar_status = 2;
-      preap_last_radar_signal = microsecond_timer_get();
-    }
-  }
+#else
+  (void)pkt;
+#endif
 }
 
-// ============================================
-// RX Hook
-// ============================================
+static void preap_radar_readdr(const CANPacket_t *src, uint16_t new_addr) {
+  CANPacket_t pkt = {.bus = 1U, .addr = new_addr, .data_len_code = src->data_len_code, .extended = src->extended};
+  const int len = (int)GET_LEN(src);
+  for (int i = 0; i < len; i++) {
+    pkt.data[i] = src->data[i];
+  }
+  preap_gtw_send(&pkt);
+}
 
-static void tesla_preap_rx_hook(const CANPacket_t *msg) {
-  // Pedal interceptor (0x552) — may arrive on bus 0 OR bus 2 depending on wiring.
-  // Must be handled BEFORE the bus-0-only bailout below.
-  // Whitelisted on both bus 0 and bus 2 in preap_rx_checks; the framework has
-  // already verified the message matches one of them, so accept either here.
-  //
-  // Gas-press threshold: 650 raw, chosen from real Pre-AP drive data:
-  //   - At-rest noise (driver not pressing): raw range 424-633, mean 470 (p99.9=602)
-  //   - Actual gas press: raw range 441-1246, mean 799 (p10=607, p50=802)
-  // The original threshold of 450 was inside the resting noise distribution and
-  // caused false gas_pressed readings that blocked pedal TX → pedal wouldn't engage.
-  // 650 gives zero false positives on rest noise while still catching the vast
-  // majority of real driver presses. Python-layer DI_pedalPos is the primary
-  // gas-override detection; the panda threshold here is a safety backstop.
-  if (preap_enable_pedal && (msg->addr == 0x552U)) {
-    int pedal_val = ((msg->data[0] << 8) | msg->data[1]);
-    gas_pressed = (pedal_val > 650);
-    if (preap_pedal_can == -1) {
-      preap_pedal_can = msg->bus;
+static void tesla_preap_rx_all_hook(const CANPacket_t *msg) {
+  if (!safety_setup.tesla_preap) {
+    return;  // modern Tesla safety mode: no gateway emulation
+  }
+  // Ignition: GTW_status (0x348) GTW_driveRailReq = byte0 bit0, counter is
+  // the low nibble of byte 6 (GTW_statusCounter). Only trust sequential
+  // counters, same as ignition.h. Tracked regardless of radar flag so the
+  // gate is already correct if the flag is set.
+  if (msg_matches(msg, 0x348U, 0U, 8U)) {
+    const uint8_t counter = msg->data[6] & 0x0FU;
+    if (safety.tesla_preap_ignition_counter_seen &&
+        (counter == (uint8_t)((safety.tesla_preap_ignition_counter_prev + 1U) % 16U))) {
+      safety.tesla_preap_ignition = (msg->data[0] & 0x01U) != 0U;
     }
+    safety.tesla_preap_ignition_counter_prev = counter;
+    safety.tesla_preap_ignition_counter_seen = true;
+  }
+
+  if (!safety_setup.tesla_preap_radar_emulation || !safety.tesla_preap_ignition || safety.relay_malfunction) {
     return;
   }
 
-  // All other RX handlers are bus 0 only.
-  if (msg->bus != 0U) return;
+  // Radar status tracking (bus 1, informational only)
+  if (msg->bus == 1U) {
+    if ((msg->addr == 0x631U) && (safety.tesla_preap_radar_status == 0)) {
+      safety.tesla_preap_radar_status = 1;
+    }
+    if ((msg->addr == 0x300U) && (safety.tesla_preap_radar_status == 1)) {
+      safety.tesla_preap_radar_status = 2;
+    }
+    return;
+  }
+  if (msg->bus != 0U) {
+    return;
+  }
 
-  // EPAS (0x370): steering angle, hands-on level, disengage detection
+  const int len = (int)GET_LEN(msg);
+  switch (msg->addr) {
+    // Group A: simple re-addresses (source lengths from DBC/fingerprint)
+    case 0x45U:  if (len == 8) { preap_radar_readdr(msg, 0x219U); } break;  // STW_ACTN_RQ
+    case 0x108U: if (len == 8) { preap_radar_readdr(msg, 0x109U); } break;  // DI_torque1
+    case 0x145U: if (len == 8) { preap_radar_readdr(msg, 0x149U); } break;  // ESP_145h
+    case 0x20AU: if (len == 8) { preap_radar_readdr(msg, 0x159U); } break;  // BrakeMessage -> ESP_C
+    case 0x308U: if (len == 8) { preap_radar_readdr(msg, 0x209U); } break;  // GTW_odo
+    case 0x30AU: if (len == 8) { preap_radar_readdr(msg, 0x2D9U); } break;  // BC_status
+    case 0x405U: if (len == 8) { preap_radar_readdr(msg, 0x2B9U); } break;  // VIP_405HS
+
+    // Group B: GTW_carConfig (0x398) -> 0x2A9 with bitfield patching
+    case 0x398U: {
+      if (len == 8) {
+        CANPacket_t pkt = {.bus = 1U, .addr = 0x2A9U, .data_len_code = msg->data_len_code, .extended = msg->extended};
+        uint32_t lo = preap_get_bytes_le(msg, 0);
+        uint32_t hi = preap_get_bytes_le(msg, 4);
+        lo = (lo & 0xFFFFF33FU) | 0x100U | 0x440U;  // country=US, radar_type=Bosch
+        hi = (hi & 0xCFFF0F0FU) | 0x10000000U |
+             ((uint32_t)safety_setup.tesla_preap_radar_position << 4U) |
+             ((uint32_t)safety_setup.tesla_preap_radar_epas_type << 12U);
+        preap_word_to_bytes(&pkt.data[0], lo);
+        preap_word_to_bytes(&pkt.data[4], hi);
+        pkt.data[7] = preap_byte_sum_checksum(&pkt);
+        preap_gtw_send(&pkt);
+      }
+      break;
+    }
+
+    // Group B: STW_ANGLHP_STAT (0x0E) -> 0x199 with SNA replacement
+    case 0x0EU: {
+      if (len == 8) {
+        CANPacket_t pkt = {.bus = 1U, .addr = 0x199U, .data_len_code = msg->data_len_code, .extended = msg->extended};
+        uint32_t lo = preap_get_bytes_le(msg, 0);
+        uint32_t hi = preap_get_bytes_le(msg, 4);
+        if (((lo >> 16U) & 0xFF3FU) == 0xFF3FU) {
+          lo = (lo & 0x00C0FFFFU) | (0x0020U << 16U);
+          hi = (hi & 0x00FFFFF0U) | 0x00000004U;  // force DELPHI sensor ID
+          const int crc = preap_compute_crc8(lo, hi, 7);
+          hi |= ((uint32_t)crc << 24U);
+        }
+        preap_word_to_bytes(&pkt.data[0], lo);
+        preap_word_to_bytes(&pkt.data[4], hi);
+        preap_gtw_send(&pkt);
+      }
+      break;
+    }
+
+    // Group C: ESP_115h (0x115, 6 bytes) -> 0x129 + synthetic DI_espControl (0x1A9)
+    case 0x115U: {
+      if (len == 6) {
+        preap_radar_readdr(msg, 0x129U);
+        const uint32_t hi_src = preap_get_bytes_le(msg, 4);
+        const int counter = (int)((hi_src & 0xF0U) >> 4U) & 0x0F;
+        const uint32_t syn_lo = 0x000C0000U | ((uint32_t)counter << 28U);
+        const int cksm = (0x38 + 0x0C + (counter << 4)) & 0xFF;
+        CANPacket_t pkt = {.bus = 1U, .addr = 0x1A9U, .data_len_code = 5U};
+        preap_word_to_bytes(&pkt.data[0], syn_lo);
+        preap_word_to_bytes(&pkt.data[4], (uint32_t)cksm);
+        preap_gtw_send(&pkt);
+      }
+      break;
+    }
+
+    // Group C: DI_torque2 (0x118, 6 bytes) -> 0x119 + synthetic ESP_wheelSpeeds (0x169)
+    case 0x118U: {
+      if (len == 6) {
+        preap_radar_readdr(msg, 0x119U);
+        const uint32_t lo = preap_get_bytes_le(msg, 0);
+        const int ws_counter = (int)(preap_get_bytes_le(msg, 4) & 0x0FU);
+        const int raw_speed = (int)((0xFFF0000U & lo) >> 16U);
+        int speed;
+        if (raw_speed == 0xFFF) {
+          speed = 0x1FFF;
+        } else {
+          const int mph_x100 = raw_speed * 5 - 2500;
+          const int kph_x100 = mph_x100 * 1609 / 1000;
+          speed = (kph_x100 < 0) ? 0 : ((kph_x100 / 4) & 0x1FFF);
+        }
+        const uint32_t ws_lo = (uint32_t)(speed | (speed << 13) | (speed << 26));
+        uint32_t ws_hi = (uint32_t)((speed >> 6) | (speed << 7) | (ws_counter << 20)) & 0x00FFFFFFU;
+        int ws_cksm = 0x76;
+        ws_cksm = (ws_cksm + (int)(ws_lo & 0xFFU) + (int)((ws_lo >> 8U) & 0xFFU) +
+                   (int)((ws_lo >> 16U) & 0xFFU) + (int)((ws_lo >> 24U) & 0xFFU)) & 0xFF;
+        ws_cksm = (ws_cksm + (int)(ws_hi & 0xFFU) + (int)((ws_hi >> 8U) & 0xFFU) +
+                   (int)((ws_hi >> 16U) & 0xFFU)) & 0xFF;
+        ws_hi |= ((uint32_t)ws_cksm << 24U);
+        CANPacket_t pkt = {.bus = 1U, .addr = 0x169U, .data_len_code = 8U};
+        preap_word_to_bytes(&pkt.data[0], ws_lo);
+        preap_word_to_bytes(&pkt.data[4], ws_hi);
+        preap_gtw_send(&pkt);
+      }
+      break;
+    }
+
+    default: break;
+  }
+}
+
+// ============================================
+// RX hook (whitelisted messages only)
+// ============================================
+
+static void tesla_preap_rx_hook(const CANPacket_t *msg) {
+  // Pedal interceptor GAS_SENSOR (0x552), bus 0 or 2 depending on wiring.
+  // First bus seen wins; TX is restricted to that bus in the tx hook.
+  // Gas threshold 650 raw from real pre-AP drive data (rest noise p99.9=602,
+  // real press p10=607); Python DI_pedalPos is primary, this is a backstop.
+  if (safety_setup.tesla_preap_enable_pedal && (msg->addr == 0x552U)) {
+    if (safety.tesla_preap_pedal_can == -1) {
+      safety.tesla_preap_pedal_can = (int)msg->bus;
+    }
+    if ((int)msg->bus == safety.tesla_preap_pedal_can) {
+      const int pedal_val = ((int)msg->data[0] << 8) | (int)msg->data[1];
+      safety.gas_pressed = pedal_val > 650;
+    }
+    return;
+  }
+  if (msg->bus != 0U) {
+    return;
+  }
+
+  // EPAS_sysStatus (0x370): steering angle, hands-on level, disengage
   if (msg->addr == 0x370U) {
-    const int angle_meas_new = (((msg->data[4] & 0x3FU) << 8) | msg->data[5]) - 8192U;
-    update_sample(&angle_meas, angle_meas_new);
+    const int angle_meas_new = (int)((((uint32_t)msg->data[4] & 0x3FU) << 8U) | msg->data[5]) - 8192;
+    update_sample(&safety.angle_meas, angle_meas_new);
 
-    const int hands_on_level = msg->data[4] >> 6;
-    const int eac_status = msg->data[6] >> 5;
-    const int eac_error_code = msg->data[2] >> 4;
+    const int hands_on_level = (int)msg->data[4] >> 6;
+    const int eac_status = (int)msg->data[6] >> 5;
+    const int eac_error_code = (int)msg->data[2] >> 4;
 
-    // Disengage on hands-on override OR EPAS actively rejecting steering commands.
-    // Error codes 6/7/8 = EPAS request validators rejected angle/rate, 9 = safety layer.
-    // All indicate the EPAS stopped steering — driver must be notified immediately.
-    bool epas_rejecting = (eac_status == 0) && (eac_error_code >= 6) && (eac_error_code <= 9);
-    steering_disengage = (hands_on_level >= 3) || epas_rejecting;
+    // Disengage on hands-on override or EPAS rejecting steering commands
+    // (error 6/7/8 = angle/rate validators, 9 = safety layer).
+    const bool epas_rejecting = (eac_status == 0) && (eac_error_code >= 6) && (eac_error_code <= 9);
+    safety.steering_disengage = (hands_on_level >= 3) || epas_rejecting;
+    if (safety.steering_disengage && !safety.tesla_preap_steering_disengage_prev) {
+      // Re-arm: reset cruise_engaged_prev so the next stalk pull is a
+      // clean rising edge for enter_controls().
+      pcm_cruise_check(false);
+    }
+    safety.tesla_preap_steering_disengage_prev = safety.steering_disengage;
+  }
 
-    // Re-arm fix: force cruise_engaged_prev reset on steering disengage
-    // so next stalk pull creates a clean rising edge
-    if (steering_disengage && !steering_disengage_prev) {
+  // ESP_B (0x155): vehicle speed / moving
+  if (msg->addr == 0x155U) {
+    const float speed = ((float)(((uint32_t)msg->data[5] << 8U) | msg->data[6]) * 0.01f) * KPH_TO_MS;
+    UPDATE_VEHICLE_SPEED(speed);
+    safety.vehicle_moving = speed > (0.5f * KPH_TO_MS);
+  }
+
+  // DI_torque1 (0x108): gas from DI_pedalPos (byte 6, 0.4%/unit; >2% = raw>5,
+  // matching Python PEDAL_DI_PRESSED) when no pedal interceptor is fitted.
+  if ((msg->addr == 0x108U) && !safety_setup.tesla_preap_enable_pedal) {
+    safety.gas_pressed = msg->data[6] > 5U;
+  }
+
+  // BrakeMessage (0x20A): brake does not drop lateral controls on pre-AP
+  // (stock cruise cancels itself on brake; pedal/stalk-ACC longitudinal
+  // brake handling is in the Python engagement FSM). Keep brake_pressed
+  // false so generic_rx_checks does not exit controls on brake alone.
+  if (msg->addr == 0x20AU) {
+    safety.brake_pressed = false;
+  }
+
+  // DI_state (0x368): cruise state for stalk-ACC TX gating + standstill
+  if (msg->addr == 0x368U) {
+    const int cruise_state = ((int)msg->data[1] >> 4) & 0x0F;
+    safety.tesla_preap_di_cruise_state = cruise_state;
+    if (cruise_state == 3) {  // STANDSTILL
+      safety.vehicle_moving = false;
+    }
+  }
+
+  // DI_torque2 (0x118): gear. Init is unknown (not Drive); leaving Drive
+  // (including to invalid/SNA) exits controls.
+  if (msg->addr == 0x118U) {
+    safety.tesla_preap_gear = ((int)msg->data[1] >> 4) & 0x07;
+    safety.tesla_preap_gear_seen = true;
+    safety.tesla_preap_gear_ts = microsecond_timer_get();
+    if (safety.tesla_preap_gear != PREAP_GEAR_DRIVE) {
+      pcm_cruise_check(false);  // also re-arms cruise_engaged_prev for next pull
+    }
+  }
+
+  // GTW_carState (0x318): doors
+  if (msg->addr == 0x318U) {
+    const int d_fl = ((int)msg->data[1] >> 4) & 0x03;
+    const int d_fr = ((int)msg->data[1] >> 6) & 0x03;
+    const int d_rl = ((int)msg->data[2] >> 6) & 0x03;
+    const int d_rr = ((int)msg->data[3] >> 5) & 0x03;
+    const int d_ft = ((int)msg->data[6] >> 2) & 0x03;
+    const int d_tr = ((int)msg->data[5] >> 6) & 0x03;
+    safety.tesla_preap_doors_open = (d_fl == 1) || (d_fr == 1) || (d_rl == 1) ||
+                                    (d_rr == 1) || (d_ft == 1) || (d_tr == 1);
+    safety.tesla_preap_doors_seen = true;
+    if (safety.tesla_preap_doors_open) {
       pcm_cruise_check(false);
     }
   }
 
-  // Vehicle speed (ESP_B: 0x155) — derive vehicle_moving from actual speed
-  if (msg->addr == 0x155U) {
-    float speed = (((msg->data[5] << 8) | msg->data[6]) * 0.01f) * KPH_TO_MS;
-    UPDATE_VEHICLE_SPEED(speed);
-    vehicle_moving = speed > (0.5f * KPH_TO_MS);
-  }
-
-  // Gas pressed from DI_torque1 (0x108) — only when pedal interceptor is not active.
-  // (The pedal interceptor path is handled above the bus-0-only bailout since it may
-  // arrive on bus 0 or bus 2.)
-  if (msg->addr == 0x108U) {
-    if (!preap_enable_pedal) {
-      gas_pressed = msg->data[6] != 0U;
-    }
-  }
-
-  // Brake (0x20a) — force false so generic_rx_checks doesn't drop controls_allowed.
-  // Pre-AP brake → steering-only is handled in the software layer.
-  if (msg->addr == 0x20aU) {
-    brake_pressed = false;
-  }
-
-  // Cruise state (DI_state: 0x368) — vehicle_moving only, engagement via stalk
-  if (msg->addr == 0x368U) {
-    int cruise_state = (msg->data[1] >> 4) & 0x0FU;
-    preap_di_cruise_state = cruise_state;
-    // Backup vehicle_moving from cruise state (standstill detection)
-    if (cruise_state == 3) {
-      vehicle_moving = false;
-    }
-  }
-
-  // Gear check (DI_torque2: 0x118) — disable controls on leaving Drive
-  if (msg->addr == 0x118U) {
-    preap_gear = (msg->data[1] >> 4) & 0x07;
-    if ((preap_gear_prev == 4) && (preap_gear != 4)) {
-      controls_allowed = false;
-    }
-    preap_gear_prev = preap_gear;
-  }
-
-  // Door check (GTW_carState: 0x318)
-  if (msg->addr == 0x318U) {
-    int d_fl = (msg->data[1] >> 4) & 0x03;
-    int d_fr = (msg->data[1] >> 6) & 0x03;
-    int d_rl = (msg->data[2] >> 6) & 0x03;
-    int d_rr = (msg->data[3] >> 5) & 0x03;
-    int d_ft = (msg->data[6] >> 2) & 0x03;
-    int d_tr = (msg->data[5] >> 6) & 0x03;
-    preap_doors_open = (d_fl == 1) || (d_fr == 1) || (d_rl == 1) || (d_rr == 1) || (d_ft == 1) || (d_tr == 1);
-    if (preap_doors_open) {
-      controls_allowed = false;
-    }
-  }
-
-  // Stalk engagement (STW_ACTN_RQ: 0x45) with echo-filtered cancel
+  // STW_ACTN_RQ (0x45): stalk engagement with echo-filtered cancel.
+  // MC_STW_ACTN_RQ counter (byte 6 low nibble) dedupes retransmitted/echo
+  // frames: a frame with the same counter as the previous one is not a new
+  // driver action. Engage only on the lever transition into RWD so holding
+  // the stalk does not keep extending the cancel echo window. Cancel frames
+  // with a fresh counter are honored after the 600ms echo window (a held
+  // cancel therefore cancels once the window passes).
   if (msg->addr == 0x45U) {
-    int lever = msg->data[0] & 0x3FU;
-    if (lever == 2) {  // RWD = pull toward driver = enable
-      if ((preap_gear == 4) && !preap_doors_open) {
-        pcm_cruise_check(true);
-        preap_last_stalk_engage_us = microsecond_timer_get();
+    const uint8_t counter = msg->data[6] & 0x0FU;
+    const int lever = (int)msg->data[0] & 0x3F;
+    const bool new_counter = !safety.tesla_preap_stalk_counter_seen ||
+                             (counter != safety.tesla_preap_stalk_counter_prev);
+    if (new_counter) {
+      const uint32_t now_us = microsecond_timer_get();
+      if ((lever == 2) && (safety.tesla_preap_stalk_lever_prev != 2)) {  // RWD pull = enable
+        const bool gear_fresh_drive = safety.tesla_preap_gear_seen &&
+                                      (safety.tesla_preap_gear == PREAP_GEAR_DRIVE) &&
+                                      (safety_get_ts_elapsed(now_us, safety.tesla_preap_gear_ts) < PREAP_GEAR_FRESH_US);
+        if (gear_fresh_drive && safety.tesla_preap_doors_seen && !safety.tesla_preap_doors_open) {
+          // A fresh pull transition is a new engage request even if a
+          // previous exit (heartbeat, rx lag) left cruise_engaged_prev set.
+          pcm_cruise_check(false);
+          pcm_cruise_check(true);
+          safety.tesla_preap_last_stalk_engage_us = now_us;
+        }
+      } else if (lever == 1) {  // FWD push = cancel
+        if (safety_get_ts_elapsed(now_us, safety.tesla_preap_last_stalk_engage_us) > PREAP_CANCEL_ECHO_WINDOW_US) {
+          pcm_cruise_check(false);
+        }
       }
-    } else if (lever == 1) {  // FWD = push away = cancel
-      uint32_t elapsed = microsecond_timer_get() - preap_last_stalk_engage_us;
-      if (elapsed > PREAP_CANCEL_ECHO_WINDOW_US) {
-        pcm_cruise_check(false);
-      }
+      safety.tesla_preap_stalk_lever_prev = lever;
     }
+    safety.tesla_preap_stalk_counter_prev = counter;
+    safety.tesla_preap_stalk_counter_seen = true;
   }
 }
 
 // ============================================
-// TX Hook
+// TX hook
 // ============================================
 
 static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
   const AngleSteeringLimits PREAP_STEERING_LIMITS = {
     .max_angle = 3600,  // 360 deg, EPAS faults above this
-    .angle_deg_to_can = 10,
+    .angle_deg_to_can = 10.0f,
     .frequency = 50U,
   };
-
-  // Pre-AP Model S is physically the same car as HW1/HW2/HW3 Model S.
-  // These values MUST match VehicleModel(TESLA_MODEL_S_HW3) in carcontroller.py.
-  // Verified: mass=2100+STD_CARGO_KG, wheelbase=2.960, steerRatio=15.0
-  //           → slip_factor = -0.0005666 (calc_slip_factor)
-  // Confirmed by Lukas (xnor-tech, former comma employee, Tesla port author).
+  // Same platform as HW1/HW2/HW3 Model S: mass-normalized vehicle model,
+  // wheelbase 2.960 m, steer ratio 15.0. Must match the Python limiter.
   const AngleSteeringParams PREAP_STEERING_PARAMS = {
-    .slip_factor = -0.0005666,
-    .steer_ratio = 15.,
-    .wheelbase = 2.96,
+    .slip_factor = -0.0005666f,
+    .steer_ratio = 15.0f,
+    .wheelbase = 2.96f,
   };
 
-  bool tx = true;
   bool violation = false;
 
-  // DAS_steeringControl (0x488)
-  if (msg->addr == 0x488U) {
-    int raw_angle_can = ((msg->data[0] & 0x7FU) << 8) | msg->data[1];
-    int desired_angle = raw_angle_can - 16384;
-    int steer_control_type = msg->data[2] >> 6;
-    bool steer_control_enabled = steer_control_type == 1;
-
+  if (msg->addr == 0x488U) {  // DAS_steeringControl, bus 0 only
+    const int raw_angle_can = (int)((((uint32_t)msg->data[0] & 0x7FU) << 8U) | msg->data[1]);
+    const int desired_angle = raw_angle_can - 16384;
+    const int steer_control_type = (int)msg->data[2] >> 6;
+    const bool steer_control_enabled = steer_control_type == 1;
+    if (msg->bus != 0U) {
+      violation = true;
+    }
     if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, PREAP_STEERING_LIMITS, PREAP_STEERING_PARAMS)) {
       violation = true;
     }
     if ((steer_control_type != 0) && (steer_control_type != 1)) {
       violation = true;
     }
-  }
-
-  // EPB_epasControl (0x214): only allow valid EAC modes (0=disable, 1=enable)
-  if (msg->addr == 0x214U) {
-    int epas_control_type = msg->data[0] & 0x07U;  // EPB_epasEACAllow: bits 2:0 of byte 0
+  } else if (msg->addr == 0x214U) {  // EPB_epasControl: EAC allow
+    const int epas_control_type = (int)msg->data[0] & 0x07;  // EPB_epasEACAllow
+    if (msg->bus != 0U) {
+      violation = true;
+    }
     if (epas_control_type > 1) {
       violation = true;
     }
-  }
-
-  // DAS_control (0x2B9): no AEB events from openpilot
-  if (msg->addr == 0x2B9U) {
-    int aeb_event = msg->data[2] & 0x03U;
-    if (aeb_event != 0) {
+    // Enabling EPAS external angle control requires controls_allowed;
+    // disabling (mode 0) is always allowed.
+    if ((epas_control_type == 1) && !safety.controls_allowed) {
       violation = true;
     }
-  }
-
-  // Stalk spoof (0x45 STW_ACTN_RQ): bound lever values, direction, and rate.
-  // CANCEL (1) always allowed. SET_ACCEL (16) is the engage spoof, allowed
-  // only while controls are allowed; as a +1 speed step (cruise ENABLED)
-  // it additionally requires the stalk-ACC flag. DECEL (32/8) and the
-  // 5-unit UP detent (4) are speed steps: stalk-ACC flag + controls +
-  // cruise ENABLED, and the 5-unit detents are never allowed from
-  // openpilot (one-unit steps only). MAIN (2) spoof is never needed.
-  // Speed steps are rate-limited to one per 200 ms in the safety layer.
-  if (msg->addr == 0x45U) {
-    int lever = msg->data[0] & 0x3FU;
-    bool is_speed_step = (lever == 32) || (lever == 8) || (lever == 4) ||
-                         ((lever == 16) && (preap_di_cruise_state == 2));
-    if (lever == 1) {
+  } else if (msg->addr == 0x45U) {  // STW_ACTN_RQ stalk spoof, bus 0 only
+    // CANCEL (1) always allowed. SET_ACCEL (16) engage spoof only while
+    // controls allowed; as a +1 speed step (cruise ENABLED) it also needs
+    // the stalk-ACC flag. DECEL 1-unit (32) is a speed step: stalk-ACC
+    // flag + controls + cruise ENABLED + 200ms rate limit. 5-unit detents
+    // (4/8) and MAIN (2) spoofs are never allowed.
+    const int lever = (int)msg->data[0] & 0x3F;
+    const bool is_speed_step = (lever == 32) || (lever == 8) || (lever == 4) ||
+                               ((lever == 16) && (safety.tesla_preap_di_cruise_state == 2));
+    if (msg->bus != 0U) {
+      violation = true;
+    } else if (lever == 1) {
       // cancel: always allowed
-    } else if (lever == 16 && !is_speed_step) {
-      if (!controls_allowed) {
+    } else if ((lever == 16) && !is_speed_step) {
+      if (!safety.controls_allowed) {
         violation = true;
       }
     } else if (is_speed_step) {
-      uint32_t now_us = microsecond_timer_get();
-      if (!preap_stalk_acc || !controls_allowed || (preap_di_cruise_state != 2) ||
-          (lever == 8) || (lever == 4) ||
-          ((now_us - preap_last_stalk_step_us) < 200000U)) {
+      const uint32_t now_us = microsecond_timer_get();
+      if (!safety_setup.tesla_preap_stalk_acc || !safety.controls_allowed ||
+          (safety.tesla_preap_di_cruise_state != 2) || (lever == 8) || (lever == 4) ||
+          (safety_get_ts_elapsed(now_us, safety.tesla_preap_last_stalk_step_us) < 200000U)) {
         violation = true;
       } else {
-        preap_last_stalk_step_us = now_us;
+        safety.tesla_preap_last_stalk_step_us = now_us;
       }
     } else {
       violation = true;
     }
-  }
-
-  // Pedal interceptor (0x551 GAS_COMMAND): parse ENABLE bit and GAS_COMMAND
-  // value to distinguish authoritative accel commands from driver-passthrough
-  // release commands.
-  //   DBC: SG_ ENABLE : 39|1@0+  →  bit 7 of data[4]
-  //   DBC: SG_ GAS_COMMAND : 7|16@0+  →  bytes 0-1 big-endian (physical 0 = raw 450)
-  //
-  //   ENABLE=0: openpilot is releasing control. Comma Pedal ignores GAS_COMMAND
-  //   and passes driver's OEM pedal voltage through. NAP's pedal passthrough
-  //   feature sends this during driver gas override for a smooth handoff.
-  //   Defense-in-depth: we still require the GAS_COMMAND raw value to be at or
-  //   below the zero point (raw <= 500, which is ~2.5% physical) so a bugged or
-  //   malicious ENABLE=0 + high-value message can't sneak through a potential
-  //   Comma Pedal firmware bug.
-  //
-  //   ENABLE=1: authoritative actuation command. Gated by get_longitudinal_allowed()
-  //   (controls_allowed && !gas_pressed_prev).
-  if (msg->addr == 0x551U) {
-    if (!preap_enable_pedal) {
+  } else if (msg->addr == 0x551U) {  // comma pedal GAS_COMMAND
+    // ENABLE bit = data[4] bit7, GAS_COMMAND = bytes 0-1 big-endian
+    // (physical 0 = raw 450). ENABLE=1 is authoritative actuation, gated by
+    // get_longitudinal_allowed(). ENABLE=0 is driver passthrough release;
+    // still require near-zero command as defense in depth.
+    // Bus is restricted to the bus the pedal interceptor was seen on
+    // (0x552); before it is seen, pedal TX is blocked (fail closed).
+    if (!safety_setup.tesla_preap_enable_pedal ||
+        (safety.tesla_preap_pedal_can == -1) ||
+        ((int)msg->bus != safety.tesla_preap_pedal_can)) {
       violation = true;
     } else {
-      bool pedal_enable = (msg->data[4] & 0x80U) != 0U;
-      int raw_gas_cmd = (msg->data[0] << 8) | msg->data[1];
+      const bool pedal_enable = (msg->data[4] & 0x80U) != 0U;
+      const int raw_gas_cmd = ((int)msg->data[0] << 8) | (int)msg->data[1];
       if (pedal_enable) {
         if (!get_longitudinal_allowed()) {
           violation = true;
         }
-      } else {
-        // ENABLE=0: only allow near-zero GAS_COMMAND values (defense-in-depth).
-        // Legitimate passthrough sends physical 0 = raw 450.
-        if (raw_gas_cmd > 500) {
-          violation = true;
-        }
+      } else if (raw_gas_cmd > 500) {
+        violation = true;
       }
     }
+  } else {
+    // Anything else (including DAS_control 0x2B9, which pre-AP must never
+    // send: there is no DAS ECU and no AEB/longitudinal command path)
+    // is blocked. The TX whitelist already excludes it; this is depth.
+    violation = true;
   }
 
-  if (violation) {
-    tx = false;
-  }
-  return tx;
+  return !violation;
 }
 
 // ============================================
-// Forwarding Hook
+// Forwarding hook
 // ============================================
 
 static bool tesla_preap_fwd_hook(int bus_num, int addr) {
   (void)bus_num;
   (void)addr;
-  // Pre-AP has no AP ECU on bus 2. Block default 0↔2 forwarding to avoid
-  // flooding a dead TX queue.
+  // No AP ECU on bus 2; block default 0<->2 forwarding. Radar bus-1 traffic
+  // reaches the host via RX, gateway frames are sent explicitly by rx_all.
   return true;
 }
 
@@ -603,80 +568,72 @@ static bool tesla_preap_fwd_hook(int bus_num, int addr) {
 // ============================================
 
 static safety_config tesla_preap_init(uint16_t param) {
-  preap_enable_pedal = GET_FLAG(param, PREAP_FLAG_ENABLE_PEDAL);
-  preap_radar_emulation = GET_FLAG(param, PREAP_FLAG_RADAR_EMULATION);
-  preap_radar_behind_nosecone = GET_FLAG(param, PREAP_FLAG_RADAR_BEHIND_NOSECONE);
-  preap_stalk_acc = GET_FLAG(param, PREAP_FLAG_STALK_ACC);
-  preap_di_cruise_state = 0;
-  preap_last_stalk_step_us = 0;
+  safety_setup.tesla_preap_enable_pedal = GET_FLAG(param, PREAP_FLAG_ENABLE_PEDAL);
+  safety_setup.tesla_preap_radar_emulation = GET_FLAG(param, PREAP_FLAG_RADAR_EMULATION);
+  safety_setup.tesla_preap_radar_behind_nosecone = GET_FLAG(param, PREAP_FLAG_RADAR_BEHIND_NOSECONE);
+  safety_setup.tesla_preap_stalk_acc = GET_FLAG(param, PREAP_FLAG_STALK_ACC);
+  safety_setup.tesla_preap_radar_position = safety_setup.tesla_preap_radar_behind_nosecone ? 1 : 0;
+  safety_setup.tesla_preap_radar_epas_type = 0;
 
-  preap_gear = 4;
-  preap_gear_prev = 4;
-  preap_doors_open = false;
-  preap_pedal_can = -1;
-  preap_radar_status = 0;
-  preap_last_radar_signal = 0;
-  preap_last_stalk_engage_us = 0;
-  preap_radar_position = preap_radar_behind_nosecone ? 1 : 0;
+  safety.tesla_preap_di_cruise_state = 0;
+  safety.tesla_preap_last_stalk_step_us = 0U;
+  safety.tesla_preap_pedal_can = -1;
+  safety.tesla_preap_gear = PREAP_GEAR_INVALID;  // unknown until DI_torque2 seen
+  safety.tesla_preap_gear_seen = false;
+  safety.tesla_preap_gear_ts = 0U;
+  safety.tesla_preap_doors_open = false;
+  safety.tesla_preap_doors_seen = false;
+  safety.tesla_preap_last_stalk_engage_us = 0U;
+  safety.tesla_preap_stalk_counter_prev = 0U;
+  safety.tesla_preap_stalk_counter_seen = false;
+  safety.tesla_preap_stalk_lever_prev = 0;
+  safety.tesla_preap_steering_disengage_prev = false;
+  safety.tesla_preap_ignition = false;
+  safety.tesla_preap_ignition_counter_prev = 0U;
+  safety.tesla_preap_ignition_counter_seen = false;
+  safety.tesla_preap_radar_status = 0;
+  safety.tesla_preap_gtw_tx_count = 0U;
+  safety.tesla_preap_gtw_last_addr = 0U;
 
-  // TX whitelist — no harness relay on Pre-AP
   static const CanMsg PREAP_TX_MSGS[] = {
     {0x488, 0, 4, .check_relay = false, .disable_static_blocking = true},  // DAS_steeringControl
-    {0x2B9, 0, 8, .check_relay = false, .disable_static_blocking = true},  // DAS_control
     {0x214, 0, 3, .check_relay = false, .disable_static_blocking = true},  // EPB_epasControl
-    {0x551, 0, 6, .check_relay = false, .disable_static_blocking = true},  // Pedal on bus 0
-    {0x551, 2, 6, .check_relay = false, .disable_static_blocking = true},  // Pedal on bus 2
-    {0x45,  0, 8, .check_relay = false, .disable_static_blocking = true},  // STW_ACTN_RQ (stalk spoof)
+    {0x551, 0, 6, .check_relay = false, .disable_static_blocking = true},  // pedal (bus restricted in tx hook)
+    {0x551, 2, 6, .check_relay = false, .disable_static_blocking = true},  // pedal (bus restricted in tx hook)
+    {0x45,  0, 8, .check_relay = false, .disable_static_blocking = true},  // STW_ACTN_RQ stalk spoof
   };
 
-  // RX checks — disable EPAS counter/checksum until we verify the Pre-AP
-  // EPAS firmware's checksum matches our compute_checksum exactly.
-  // Mismatched validation caused silent 21s steering dropout.
-  static RxCheck preap_rx_checks[] = {
-    {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus
-    {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
-    {.msg = {{0x118, 0, 6, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque2
-    {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
-    {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
-    {.msg = {{0x318, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // GTW_carState
-    {.msg = {{0x45,  0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // STW_ACTN_RQ
-    {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_B
+  // 0x370 checksum+counter enforced; other messages ignore checksum/counter
+  // until their algorithms are verified (see header comment).
+  static const RxCheck preap_rx_checks[] = {
+    {.msg = {{0x370, 0, 8, .frequency = 25U,  .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}},  // EPAS_sysStatus
+    {.msg = {{0x108, 0, 8, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // DI_torque1
+    {.msg = {{0x118, 0, 6, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // DI_torque2
+    {.msg = {{0x20A, 0, 8, .frequency = 50U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // BrakeMessage
+    {.msg = {{0x368, 0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // DI_state
+    {.msg = {{0x318, 0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // GTW_carState
+    {.msg = {{0x45,  0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // STW_ACTN_RQ
+    {.msg = {{0x155, 0, 8, .frequency = 50U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},  // ESP_B
   };
 
-  // Pedal-enabled variant: adds 0x552 (GAS_SENSOR) to rx_checks so the
-  // framework routes it to the rx hook. Split into its own array because
-  // frequency=0 causes divide-by-zero in safety_tick (safety.h:330), which
-  // marks the check as lagging and trips safetyRxChecksInvalid → controls
-  // mismatch on cars without a pedal. 50Hz matches the Comma Pedal firmware.
-  static RxCheck preap_rx_checks_with_pedal[] = {
-    {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x118, 0, 6, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x318, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x45,  0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{0x552, 0, 6, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true},
-             {0x552, 2, 6, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }}},  // GAS_SENSOR
+  // Pedal variant adds GAS_SENSOR (0x552) on bus 0 or 2. Separate array so
+  // cars without a pedal don't trip rx-check lagging on a missing message.
+  static const RxCheck preap_rx_checks_with_pedal[] = {
+    {.msg = {{0x370, 0, 8, .frequency = 25U,  .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x108, 0, 8, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x118, 0, 6, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x20A, 0, 8, .frequency = 50U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x368, 0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x318, 0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x45,  0, 8, .frequency = 10U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x155, 0, 8, .frequency = 50U,  .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
+    {.msg = {{0x552, 0, 6, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
+             {0x552, 2, 6, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}}},  // GAS_SENSOR
   };
 
-  return preap_enable_pedal ? BUILD_SAFETY_CFG(preap_rx_checks_with_pedal, PREAP_TX_MSGS)
-                            : BUILD_SAFETY_CFG(preap_rx_checks, PREAP_TX_MSGS);
+  return safety_setup.tesla_preap_enable_pedal ? BUILD_SAFETY_CFG(preap_rx_checks_with_pedal, PREAP_TX_MSGS)
+                                               : BUILD_SAFETY_CFG(preap_rx_checks, PREAP_TX_MSGS);
 }
 
-// ============================================
-// Hooks struct
-// ============================================
 
-const safety_hooks tesla_preap_hooks = {
-  .init = tesla_preap_init,
-  .rx = tesla_preap_rx_hook,
-  .rx_all = tesla_preap_gtw_emulation,  // must see ALL CAN traffic for radar GTW forwarding
-  .tx = tesla_preap_tx_hook,
-  .fwd = tesla_preap_fwd_hook,
-  .get_counter = tesla_preap_get_counter,
-  .get_checksum = tesla_preap_get_checksum,
-  .compute_checksum = tesla_preap_compute_checksum,
-  .get_quality_flag_valid = NULL,
-};
+#endif  // SAFETY_MODES_TESLA_PREAP_H

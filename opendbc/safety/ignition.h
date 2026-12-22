@@ -24,6 +24,7 @@ static uint8_t prev_counter_rivian = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_tesla = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_vw_meb = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_psa[3] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER, IGNITION_NO_COUNTER};
+static uint8_t prev_counter_tesla_legacy[2] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER};
 
 void ignition_can_reset(void) {
   ignition_can = false;
@@ -34,6 +35,8 @@ void ignition_can_reset(void) {
   for (int i = 0; i < 3; i++) {
     prev_counter_psa[i] = IGNITION_NO_COUNTER;
   }
+  prev_counter_tesla_legacy[0] = IGNITION_NO_COUNTER;
+  prev_counter_tesla_legacy[1] = IGNITION_NO_COUNTER;
 }
 
 void ignition_can_hook(const CANPacket_t *msg) {
@@ -69,6 +72,19 @@ void ignition_can_hook(const CANPacket_t *msg) {
       ignition_can_cnt = 0U;
     }
     prev_counter_tesla = counter;
+  }
+
+  // Tesla legacy (pre-AP / HW1 Model S/X) exception: GTW_status on bus 0 or 1
+  if (msg_matches(msg, 0x348U, 0U, 8U) || msg_matches(msg, 0x348U, 1U, 8U)) {
+    uint8_t counter = msg->data[6] & 0xFU;  // GTW_statusCounter
+
+    if ((prev_counter_tesla_legacy[msg->bus] != IGNITION_NO_COUNTER) &&
+        (counter == ((prev_counter_tesla_legacy[msg->bus] + 1U) % 16U))) {
+      // GTW_status->GTW_driveRailReq
+      ignition_can = GET_BIT(msg, 0U);
+      ignition_can_cnt = 0U;
+    }
+    prev_counter_tesla_legacy[msg->bus] = counter;
   }
 
   // Mazda exception

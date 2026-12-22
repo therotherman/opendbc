@@ -203,7 +203,12 @@ struct CarState {
   vehicleSensorsInvalid @52 :Bool;  # invalid steering angle readings, etc.
   lowSpeedAlert @56 :Bool;  # lost steering control due to a dynamic min steering speed
   blockPcmEnable @60 :Bool;  # whether to allow PCM to enable this frame
-  carNotReady @61 :Bool;  # car is transiently refusing engagement, used to prevent a fault if engaged
+  carNotReady @61 :Bool;
+  pedalMaxRegen @62 :Bool;     # pre-AP pedal at max regen, driver should brake for more decel
+  pedalLongActive @63 :Bool;   # pre-AP pedal longitudinal mode is active
+  teslaCCEngaged @64 :Bool;    # pre-AP: stock Tesla CC engaging edge (no-pedal mode)
+  teslaCCDisengaged @65 :Bool; # pre-AP: stock Tesla CC disengaging edge
+  teslaCCNotArmed @66 :Bool;   # pre-AP: lateral engaged but stock CC not in STANDBY/ENABLED  # car is transiently refusing engagement, used to prevent a fault if engaged
 
   # cruise state
   cruiseState @10 :CruiseState;
@@ -648,7 +653,6 @@ struct CarParams {
     volvo @36;
     bmw @37;
     mg @38;
-    teslaPreap @39;
   }
 
   enum SteerControlType {

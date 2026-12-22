@@ -29,7 +29,7 @@ from opendbc.car.tesla.preap.nap_conf import (
   PEDAL_BP, PEDAL_MAX_VALUES,
   ACCEL_MAX, REGEN_MAX,
 )
-from opendbc.car.tesla.pedal.controller import (
+from opendbc.car.tesla.preap.pedal_controller import (
   get_zero_torque,
   PEDAL_RAMP_RATE_UP, PEDAL_RAMP_RATE_DOWN,
 )

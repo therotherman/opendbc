@@ -42,7 +42,6 @@
 #define SAFETY_PSA 31U
 #define SAFETY_BYD 35U
 #define SAFETY_MG 38U
-#define SAFETY_TESLA_PREAP 39U
 #endif
 
 #define GET_FLAG(value, mask) (((value) & (mask)) == (mask))
@@ -227,12 +226,14 @@ typedef bool (*get_quality_flag_valid_t)(const CANPacket_t *msg);
 
 typedef safety_config (*safety_hook_init)(uint16_t param);
 typedef void (*rx_hook)(const CANPacket_t *msg);
+typedef void (*rx_all_hook)(const CANPacket_t *msg);  // sees every RX frame, not only rx_checks
 typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message is allowed
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
 
 typedef struct {
   safety_hook_init init;
   rx_hook rx;
+  rx_all_hook rx_all;  // optional, NULL for most modes
   tx_hook tx;
   fwd_hook fwd;
   get_checksum_t get_checksum;
@@ -242,6 +243,7 @@ typedef struct {
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
+bool safety_is_primary_copy(void);  // true in the A copy; gate side effects (e.g. can_send) on this
 bool safety_tx_hook(CANPacket_t *msg);
 bool get_longitudinal_allowed(void);
 
@@ -338,6 +340,27 @@ typedef struct {
   bool tesla_autopark;
   bool tesla_autopark_prev;
 
+  // tesla pre-AP (SAFETY_TESLA_PREAP)
+  int tesla_preap_di_cruise_state;
+  uint32_t tesla_preap_last_stalk_step_us;
+  int tesla_preap_pedal_can;
+  int tesla_preap_gear;
+  bool tesla_preap_gear_seen;
+  uint32_t tesla_preap_gear_ts;
+  bool tesla_preap_doors_open;
+  bool tesla_preap_doors_seen;
+  uint32_t tesla_preap_last_stalk_engage_us;
+  uint8_t tesla_preap_stalk_counter_prev;
+  bool tesla_preap_stalk_counter_seen;
+  int tesla_preap_stalk_lever_prev;
+  bool tesla_preap_steering_disengage_prev;
+  bool tesla_preap_ignition;
+  uint8_t tesla_preap_ignition_counter_prev;
+  bool tesla_preap_ignition_counter_seen;
+  int tesla_preap_radar_status;
+  uint32_t tesla_preap_gtw_tx_count;
+  uint32_t tesla_preap_gtw_last_addr;
+
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;
   bool volkswagen_brake_pedal_switch;
@@ -382,6 +405,14 @@ typedef struct {
 
   bool tesla_longitudinal;
 
+  bool tesla_preap;  // SAFETY_TESLA param flag 32 selects pre-AP hooks
+  bool tesla_preap_enable_pedal;
+  bool tesla_preap_radar_emulation;
+  bool tesla_preap_radar_behind_nosecone;
+  bool tesla_preap_stalk_acc;
+  int tesla_preap_radar_position;
+  int tesla_preap_radar_epas_type;
+
   bool toyota_secoc;
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
@@ -421,6 +452,5 @@ extern const safety_hooks volkswagen_pq_hooks;
 extern const safety_hooks psa_hooks;
 extern const safety_hooks byd_hooks;
 extern const safety_hooks mg_hooks;
-extern const safety_hooks tesla_preap_hooks;
 
 #endif  // SAFETY_DECLARATIONS_H

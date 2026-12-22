@@ -127,27 +127,49 @@ class NAPConf:
     self._cache[key] = value
     self._save()
 
-  # Params helpers
+  # Params helpers. The NAP* keys must be declared in openpilot's
+  # params_keys.h (see nap_params.py); if a key is missing there, Params
+  # raises. Fail soft to the JSON config instead of crashing card, and log
+  # once per key so the missing declaration is visible in the route log.
+  _warned_param_keys = set()
+
+  def _params_unavailable(self, param_key, exc):
+    if param_key not in self._warned_param_keys:
+      self._warned_param_keys.add(param_key)
+      carlog.warning("nap_conf: Params key %s unavailable (%s), using JSON config; "
+                     "declare it in openpilot params_keys.h", param_key, exc)
 
   def _get_param_bool(self, param_key, json_key, default=False):
     if _PARAMS_AVAILABLE:
-      return _params.get_bool(param_key)
+      try:
+        return _params.get_bool(param_key)
+      except Exception as exc:
+        self._params_unavailable(param_key, exc)
     return self._get(json_key, default)
 
   def _put_param_bool(self, param_key, json_key, value):
     if _PARAMS_AVAILABLE:
-      _params.put_bool_nonblocking(param_key, bool(value))
+      try:
+        _params.put_bool_nonblocking(param_key, bool(value))
+      except Exception as exc:
+        self._params_unavailable(param_key, exc)
     self._put(json_key, bool(value))
 
   def _get_param_float(self, param_key, json_key, default):
     if _PARAMS_AVAILABLE:
-      val = _params.get(param_key, return_default=True)
-      return float(val) if val is not None else default
+      try:
+        val = _params.get(param_key, return_default=True)
+        return float(val) if val is not None else default
+      except Exception as exc:
+        self._params_unavailable(param_key, exc)
     return float(self._get(json_key, default))
 
   def _put_param_float(self, param_key, json_key, value):
     if _PARAMS_AVAILABLE:
-      _params.put(param_key, float(value))
+      try:
+        _params.put(param_key, float(value))
+      except Exception as exc:
+        self._params_unavailable(param_key, exc)
     self._put(json_key, float(value))
 
   # Bool properties
@@ -207,14 +229,20 @@ class NAPConf:
   @property
   def pedal_can_zero(self):
     if _PARAMS_AVAILABLE:
-      bus = _params.get(NAPParamKeys.PEDAL_CAN_BUS, return_default=True)
-      return bus == 0
+      try:
+        bus = _params.get(NAPParamKeys.PEDAL_CAN_BUS, return_default=True)
+        return bus == 0
+      except Exception as exc:
+        self._params_unavailable(NAPParamKeys.PEDAL_CAN_BUS, exc)
     return self._get('pedal_can_zero', False)
 
   @pedal_can_zero.setter
   def pedal_can_zero(self, value):
     if _PARAMS_AVAILABLE:
-      _params.put(NAPParamKeys.PEDAL_CAN_BUS, 0 if value else 2)
+      try:
+        _params.put(NAPParamKeys.PEDAL_CAN_BUS, 0 if value else 2)
+      except Exception as exc:
+        self._params_unavailable(NAPParamKeys.PEDAL_CAN_BUS, exc)
     self._put('pedal_can_zero', bool(value))
 
   # Engagement
@@ -290,11 +318,7 @@ class NAPConf:
   @property
   def pedal_zero(self):
     """Coast position: calib_zero - 1/factor"""
-    if _PARAMS_AVAILABLE:
-      calib_zero_val = _params.get(NAPParamKeys.PEDAL_CALIB_ZERO, return_default=True)
-      calib_zero = float(calib_zero_val) if calib_zero_val is not None else 0.0
-    else:
-      calib_zero = float(self._get('pedal_calib_zero', 0.0))
+    calib_zero = self._get_param_float(NAPParamKeys.PEDAL_CALIB_ZERO, 'pedal_calib_zero', 0.0)
     factor = self.pedal_factor
     if factor == 0:
       factor = 1.0
@@ -302,9 +326,7 @@ class NAPConf:
 
   @pedal_zero.setter
   def pedal_zero(self, value):
-    if _PARAMS_AVAILABLE:
-      _params.put(NAPParamKeys.PEDAL_CALIB_ZERO, float(value))
-    self._put('pedal_calib_zero', float(value))
+    self._put_param_float(NAPParamKeys.PEDAL_CALIB_ZERO, 'pedal_calib_zero', float(value))
 
   @property
   def pedal_factor(self):

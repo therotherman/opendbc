@@ -213,6 +213,18 @@ int get_curvature_meas_max(void){
 
 // ***** car specific helpers *****
 
+int get_tesla_preap_gtw_tx_count(void){
+  return (int)safety.tesla_preap_gtw_tx_count;
+}
+
+int get_tesla_preap_gtw_last_addr(void){
+  return (int)safety.tesla_preap_gtw_last_addr;
+}
+
+bool get_tesla_preap_ignition(void){
+  return safety.tesla_preap_ignition;
+}
+
 void set_honda_alt_brake_msg(bool c){
   safety_a.setup.honda_alt_brake_msg = c;
   safety_b.setup.honda_alt_brake_msg = c;

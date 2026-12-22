@@ -1,10 +1,13 @@
 import numpy as np
 
-from opendbc.car import get_safety_config, structs, STD_CARGO_KG
+from opendbc.car import get_safety_config, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 
-# Safety param flags matching tesla_preap.h (renumbered — LONG_CONTROL removed as dead code)
+# Safety param flags matching tesla_preap.h. Pre-AP uses the stock
+# SafetyModel.tesla with flag 32 selecting the pre-AP hooks, so no new
+# SafetyModel enum value is needed in openpilot's cereal.
+TESLA_FLAG_PREAP = 32
 PREAP_FLAG_ENABLE_PEDAL = 1
 PREAP_FLAG_RADAR_EMULATION = 2
 PREAP_FLAG_RADAR_BEHIND_NOSECONE = 4
@@ -35,7 +38,7 @@ def get_preap_accel_limits(current_speed):
 
 def get_preap_params(ret, fingerprint):
   # Build safety param flags for the standalone Pre-AP safety mode
-  flags = 0
+  flags = TESLA_FLAG_PREAP
   use_pedal = nap_conf.use_pedal
   # Stalk-emulated ACC: no pedal, driver opted in. Pedal takes precedence.
   stalk_acc = (not use_pedal) and nap_conf.follow_lead_enabled
@@ -54,7 +57,7 @@ def get_preap_params(ret, fingerprint):
     flags |= PREAP_FLAG_STALK_ACC
 
   ret.safetyConfigs = [
-    get_safety_config(structs.CarParams.SafetyModel.teslaPreap, int(flags)),
+    get_safety_config(structs.CarParams.SafetyModel.tesla, int(flags)),
   ]
   ret.radarUnavailable = not radar_enabled
   ret.steerControlType = structs.CarParams.SteerControlType.angle
@@ -72,11 +75,9 @@ def get_preap_params(ret, fingerprint):
     ret.longitudinalTuning.kpV = PEDAL_LONG_KP_V
     ret.longitudinalTuning.kiBP = PEDAL_LONG_K_BP
     ret.longitudinalTuning.kiV = PEDAL_LONG_KI_V
-    # kf=1.0 feedforward: a_target passes through 1:1 to pedal mapping
-    try:
-      ret.longitudinalTuning.kf = 1.0
-    except AttributeError:
-      pass  # kf not available in all capnp schema versions
+    # kf=1.0 feedforward: a_target passes through 1:1 to pedal mapping.
+    # In 1.0 LongitudinalPIDTuning is a union; kf lives in the deprecated arm.
+    ret.longitudinalTuning.deprecated.kf = 1.0
     ret.longitudinalActuatorDelay = 0.4
 
   # Legacy Model S steering and physical params
@@ -84,15 +85,13 @@ def get_preap_params(ret, fingerprint):
   ret.steerActuatorDelay = 0.1
   ret.steerAtStandstill = True
   ret.alphaLongitudinalAvailable = False
-  ret.vEgoStopping = 0.1
-  ret.vEgoStarting = 0.1
-  ret.stoppingDecelRate = 1.0
+  # vEgoStopping/vEgoStarting/stoppingDecelRate were removed from CarParams
+  # in 1.0; planner stopping behavior uses its defaults. Pre-AP cannot brake
+  # to a stop in any mode (pedal regen / stock cruise only).
 
   # Pre-AP Model S is physically the same platform as HW1/HW2/HW3 Model S.
-  # Vehicle params (mass=2100, wheelbase=2.960, steerRatio=15.0) come from
-  # CarSpecs in values.py — do NOT override them here to avoid double-counting
-  # STD_CARGO_KG (the framework adds it automatically).
-  # Confirmed by Lukas (xnor-tech): identical to HW3.
+  # Wheelbase/steerRatio come from CarSpecs in values.py (2.960 / 15.0);
+  # 1.0 vehicle model is mass-normalized, so there is no mass to set here.
   ret.centerToFront = ret.wheelbase * 0.5
 
   return ret

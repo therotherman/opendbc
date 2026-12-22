@@ -63,6 +63,19 @@ class CAR(Platforms):
     [TeslaCarDocsHW4("Tesla Model X (with HW4) 2024")],
     CarSpecs(wheelbase=2.960, steerRatio=12.0),
   )
+  # Pre-Autopilot Model S (2012-14): no AP ECU, party CAN on bus 0, optional
+  # Bosch radar on bus 1. Experimental / informed-tester only: see
+  # PREAP-1.0-PORT.md for parked checks and known limits before driving.
+  TESLA_MODEL_S_PREAP = TeslaPlatformConfig(
+    [CarDocs("Tesla Model S (Pre-AP) 2012-14", "All", car_parts=CarParts.common([CarHarness.custom]))],
+    CarSpecs(wheelbase=2.960, steerRatio=15.0),
+    {
+      Bus.chassis: 'tesla_preap',
+      Bus.party: 'tesla_preap',
+      Bus.pt: 'tesla_preap',
+      Bus.radar: 'tesla_radar_bosch_generated',
+    },
+  )
 
 
 FW_QUERY_CONFIG = FwQueryConfig(
@@ -127,3 +140,26 @@ class TeslaFlags(IntFlag):
 DBC = CAR.create_dbc_map()
 
 STEER_THRESHOLD = 1
+
+
+class CruiseButtons:
+  """
+  Cruise stalk button values from STW_ACTN_RQ.SpdCtrlLvr_Stat (pre-AP DBC):
+  32 "DN_1ST" 16 "UP_1ST" 8 "DN_2ND" 4 "UP_2ND" 2 "RWD" 1 "FWD" 0 "IDLE"
+  """
+  IDLE = 0
+  CANCEL = 1        # FWD - push away from driver
+  MAIN = 2          # RWD - pull toward driver (engagement)
+  SET_ACCEL = 16    # UP_1ST - from STANDBY: set cruise; from ENABLED: +1 unit
+  RES_ACCEL = 16    # UP_1ST alias
+  RES_ACCEL_2ND = 4   # UP_2ND - 5-unit detent up
+  DECEL_SET = 32    # DN_1ST - 1-unit detent down
+  DECEL_2ND = 8     # DN_2ND - 5-unit detent down
+
+  @classmethod
+  def is_accel(cls, btn):
+    return btn in (cls.RES_ACCEL, cls.RES_ACCEL_2ND)
+
+  @classmethod
+  def is_decel(cls, btn):
+    return btn in (cls.DECEL_SET, cls.DECEL_2ND)

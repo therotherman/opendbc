@@ -4,6 +4,9 @@
 #include "opendbc/safety/declarations.h"
 
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_get_counter(msg);
+  }
   // default: 0x257, 0x118, 0x145, 0x286, 0x311
   // Signal: DI_speedCounter, DI_systemStatusCounter, ESP_statusCounter, DI_locStatusCounter, UI_warningCounter
   uint8_t cnt = msg->data[1] & 0x0FU;
@@ -42,10 +45,16 @@ static uint32_t tesla_get_checksum_byte(const uint32_t addr) {
 }
 
 static uint32_t tesla_get_checksum(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_get_checksum(msg);
+  }
   return msg->data[tesla_get_checksum_byte(msg->addr)];
 }
 
 static uint32_t tesla_compute_checksum(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_compute_checksum(msg);
+  }
   uint32_t checksum_byte = tesla_get_checksum_byte(msg->addr);
   uint8_t chksum = (uint8_t)((msg->addr & 0xFFU) + ((msg->addr >> 8) & 0xFFU));
   uint32_t len = GET_LEN(msg);
@@ -58,6 +67,9 @@ static uint32_t tesla_compute_checksum(const CANPacket_t *msg) {
 }
 
 static bool tesla_get_quality_flag_valid(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    return true;  // pre-AP rx checks ignore quality flags
+  }
   bool valid = false;
   if (msg->addr == 0x155U) {
     valid = GET_BIT(msg, 40U);  // ESP_wheelSpeedsQF
@@ -81,6 +93,10 @@ static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool en
 }
 
 static void tesla_rx_hook(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    tesla_preap_rx_hook(msg);
+    return;
+  }
   // Steering angle: (0.1 * val) - 819.2 in deg.
   if (msg_matches(msg, 0x370U, 0U)) {
     // Store it 1/10 deg to match steering request
@@ -163,6 +179,9 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
 }
 
 static bool tesla_tx_hook(const CANPacket_t *msg) {
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_tx_hook(msg);
+  }
   const AngleSteeringLimits TESLA_STEERING_LIMITS = {
     .max_angle = 3600,  // 360 deg, EPAS faults above this
     .angle_deg_to_can = 10.f,
@@ -262,6 +281,9 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 }
 
 static bool tesla_fwd_hook(int bus_num, int addr) {
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_fwd_hook(bus_num, addr);
+  }
   bool block_msg = false;
 
   if (bus_num == 2) {
@@ -287,6 +309,13 @@ static bool tesla_fwd_hook(int bus_num, int addr) {
 }
 
 static safety_config tesla_init(uint16_t param) {
+  // Pre-AP Model S: same safety mode, flag 32 selects the pre-AP hooks in
+  // tesla_preap.h (lower param bits are the pre-AP feature flags).
+  safety_setup.tesla_preap = GET_FLAG(param, TESLA_FLAG_PREAP);
+  if (safety_setup.tesla_preap) {
+    return tesla_preap_init(param);
+  }
+
   static const CanMsg TESLA_M3_Y_TX_MSGS[] = {
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = false},                                   // DAS_control (for cancel)
@@ -333,6 +362,7 @@ static safety_config tesla_init(uint16_t param) {
 static const safety_hooks tesla_hooks = {
   .init = tesla_init,
   .rx = tesla_rx_hook,
+  .rx_all = tesla_preap_rx_all_hook,  // no-op unless TESLA_FLAG_PREAP
   .tx = tesla_tx_hook,
   .fwd = tesla_fwd_hook,
   .get_counter = tesla_get_counter,

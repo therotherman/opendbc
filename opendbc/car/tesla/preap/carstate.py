@@ -37,7 +37,7 @@ def update_preap(cs, can_parsers):
   ret.gasPressed = cp_pt.vl["DI_torque1"]["DI_pedalPos"] > PEDAL_DI_PRESSED
 
   # Brake pedal
-  ret.brake = 0
+  # CarState.brake was removed in 1.0; brakePressed below is the signal.
   real_brake_pressed = cp_chassis.vl["BrakeMessage"]["driverBrakeStatus"] == 2
   ret.brakePressed = real_brake_pressed
 
@@ -193,12 +193,11 @@ def get_preap_can_parsers(CP):
   # math.nan frequency = don't invalidate CAN health if pedal is absent
   pedal_messages = [("GAS_SENSOR", math.nan)]
 
-  ap_messages = [("ESP_B", 0)]
-
+  # Bus.ap_pt was removed in opendbc 1.0; all pre-AP traffic is on the party
+  # bus (0) except the optional pedal interceptor (bus 0 or 2).
   return {
     Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], party_messages, CANBUS.party),
     Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], pedal_messages, pedal_bus),
     Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CANBUS.party),
-    Bus.ap_pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.party),
     Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis], chassis_messages, CANBUS.party),
   }
