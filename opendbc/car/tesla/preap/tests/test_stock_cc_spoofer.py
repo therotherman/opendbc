@@ -208,3 +208,32 @@ class TestCounterMath:
     # Counter = (15+1) % 16 = 0
     last_call = can.create_action_request.call_args_list[-1]
     assert last_call.args[2] == 0
+
+
+class TestStalkStepLatch:
+  """Regression: step set on a non-TX frame must not be dropped.
+
+  StalkACC returns a button for one frame; carcontroller clears
+  CS.preap_acc_step_button next frame; TX only on frame % 10 == 0.
+  """
+
+  def test_step_latched_until_tx_slot(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(di_cruise_state="ENABLED")
+    cs.preap_acc_step_button = CruiseButtons.DECEL_SET
+    cs.di_cruise_set_units = 28.0
+    # Frame 3 is not a TX slot: no send, but button latched + field cleared
+    assert s.update(cs, frame=3, tesla_can=can, can_bus_party=CAN_BUS) == []
+    assert cs.preap_acc_step_button is None
+    # Carcontroller clears/overwrites the field on later frames
+    for frame in range(4, 10):
+      cs.preap_acc_step_button = None
+      assert s.update(cs, frame=frame, tesla_can=can, can_bus_party=CAN_BUS) == []
+    # Next TX slot sends exactly the latched step
+    sends = s.update(cs, frame=10, tesla_can=can, can_bus_party=CAN_BUS)
+    assert len(sends) == 1
+    can.create_action_request.assert_called_with(
+      CruiseButtons.DECEL_SET, CAN_BUS, 4, cs.msg_stw_actn_req)
+    # And it does not repeat
+    assert s.update(cs, frame=20, tesla_can=can, can_bus_party=CAN_BUS) == []
