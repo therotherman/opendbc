@@ -37,6 +37,7 @@ class StockCCSpoofer:
     self.cancel_pending = False
     self.cancel_frame = -1_000_000
     self.prev_di_cc_engaged = False
+    self.pending_step_button = None  # latched stalk-ACC step awaiting TX slot
     self.pcc_event = None
 
   def update(self, CS, frame, tesla_can, can_bus_party):
@@ -44,6 +45,7 @@ class StockCCSpoofer:
 
     # --- Bridge engagement-FSM intent to internal state ---
     if getattr(CS, "preap_cc_cancel_needed", False):
+      self.pending_step_button = None
       self.cancel_pending = True
       self.cancel_frame = frame
       # Cancel beats engage: abort any in-flight ENGAGING.
@@ -56,20 +58,34 @@ class StockCCSpoofer:
       carlog.debug("StockCC: ENGAGING (di=%s)", getattr(CS, "di_cruise_state", "OFF"))
       CS.preap_cc_engage_needed = False
 
-    # --- TX one frame per 10ms slot (frame % 10 == 0) ---
+    # Latch stalk-ACC step: StalkACC returns a button for ONE frame, but TX
+    # only happens on frame % 10 == 0 slots and carcontroller clears
+    # CS.preap_acc_step_button next frame -- without latching, ~90% of steps
+    # were dropped before reaching the bus (set speed never changed).
+    if getattr(CS, "preap_acc_step_button", None) is not None:
+      self.pending_step_button = CS.preap_acc_step_button
+      CS.preap_acc_step_button = None
+
+    # --- TX one frame per slot (frame % 10 == 0, i.e. every 100 ms) ---
     cancel_ready = (frame - self.cancel_frame) >= CANCEL_DELAY_FRAMES
     if self.cancel_pending and cancel_ready and frame % 10 == 0:
       sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.CANCEL)
       if sent is not None:
         can_sends.append(sent)
         self.cancel_pending = False
-    elif getattr(CS, "preap_acc_step_button", None) is not None and frame % 10 == 0:
+    elif self.pending_step_button is not None and frame % 10 == 0:
       # Stalk-ACC one-unit speed step (stalk_acc.py decides, panda bounds).
-      sent = self._send(CS, tesla_can, can_bus_party, CS.preap_acc_step_button)
+      button = self.pending_step_button
+      self.pending_step_button = None
+      sent = self._send(CS, tesla_can, can_bus_party, button)
       if sent is not None:
         can_sends.append(sent)
         CS.preap_acc_last_spoof_ms = int(time.time() * 1000)
-      CS.preap_acc_step_button = None
+        carlog.warning("StockCC: stalk step TX button=%s di=%s set=%s frame=%d",
+                       button, getattr(CS, "di_cruise_state", "?"),
+                       getattr(CS, "di_cruise_set_units", "?"), frame)
+      else:
+        carlog.warning("StockCC: stalk step DROPPED (no STW frame) button=%s", button)
     elif self.cc_engage_phase == _PHASE_ENGAGING and frame % 10 == 0:
       di_state = getattr(CS, "di_cruise_state", "OFF")
       timed_out = (frame - self.cc_engage_start_frame) >= CC_ENGAGE_TIMEOUT_FRAMES
