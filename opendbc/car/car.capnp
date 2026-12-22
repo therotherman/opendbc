@@ -214,6 +214,12 @@ struct CarState {
   # button presses
   buttonEvents @11 :List(ButtonEvent);
   buttonEnable @57 :Bool;  # user is requesting enable, usually one frame. set if pcmCruise=False
+  # Pre-AP Tesla (teslaopen): stock cruise / pedal state, ordinals append-only
+  teslaCCEngaged @62 :Bool;
+  teslaCCDisengaged @63 :Bool;
+  teslaCCNotArmed @64 :Bool;
+  pedalMaxRegen @65 :Bool;
+  pedalLongActive @66 :Bool;
   leftBlinker @20 :Bool;
   rightBlinker @21 :Bool;
   genericToggle @23 :Bool;

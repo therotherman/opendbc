@@ -59,6 +59,13 @@ class CAR(Platforms):
     CarSpecs(wheelbase=2.890, steerRatio=12.0),
     {Bus.party: 'tesla_model3_party', Bus.radar: 'tesla_radar_continental_generated'},
   )
+  # Pre-AP Model S (2012-2014, no Autopilot hardware): teslaopen port.
+  # DBC is tesla_preap on every bus; safety teslaPreap, stalk-tap following.
+  TESLA_MODEL_S_PREAP = TeslaPlatformConfig(
+    [TeslaCarDocsHW3("Tesla Model S (pre-AP) 2012-14")],
+    CarSpecs(wheelbase=2.960, steerRatio=15.0),
+    {Bus.party: 'tesla_preap', Bus.pt: 'tesla_preap', Bus.chassis: 'tesla_preap', Bus.radar: 'tesla_preap'},
+  )
   TESLA_MODEL_X = TeslaPlatformConfig(
     [TeslaCarDocsHW4("Tesla Model X (with HW4) 2024")],
     CarSpecs(wheelbase=2.960, steerRatio=12.0),

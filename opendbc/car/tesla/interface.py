@@ -4,6 +4,7 @@ from opendbc.car.tesla.carcontroller import CarController
 from opendbc.car.tesla.carstate import CarState
 from opendbc.car.tesla.values import TeslaSafetyFlags, TeslaFlags, CANBUS, CAR, DBC
 from opendbc.car.tesla.radar_interface import RadarInterface, RADAR_START_ADDR
+from opendbc.car.tesla.preap.interface import get_preap_params, get_preap_accel_limits
 
 
 class CarInterface(CarInterfaceBase):
@@ -11,9 +12,24 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
   RadarInterface = RadarInterface
 
+  # NOTE(preap-1.0): preap carstate/carcontroller are function-style
+  # (update_preap / PreAPLongController) with 0.11-era imports
+  # (tesla.pedal.controller, CruiseButtons); class adapters are the
+  # coordinator/BogPilot-vendor integration step. Params/platform wired here.
+
+  @staticmethod
+  def get_pid_accel_limits(CP, current_speed, cruise_speed):
+    if CP.carFingerprint == CAR.TESLA_MODEL_S_PREAP:
+      return get_preap_accel_limits(current_speed)
+    return CarInterfaceBase.get_pid_accel_limits(CP, current_speed, cruise_speed)
+
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "tesla"
+    if candidate == CAR.TESLA_MODEL_S_PREAP:
+      # Pre-AP Model S only: no Autopilot hardware, EPAS flashed, stalk-tap
+      # following (cruise set-speed + regen, no throttle) unless pedal fitted.
+      return get_preap_params(ret, fingerprint)
 
     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.tesla)]
 
