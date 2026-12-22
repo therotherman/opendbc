@@ -21,6 +21,7 @@
 #include "opendbc/safety/modes/chrysler_cusw.h"
 #include "opendbc/safety/modes/rivian.h"
 #include "opendbc/safety/modes/mg.h"
+#include "opendbc/safety/modes/tesla_preap.h"
 #include "opendbc/safety/modes/subaru.h"
 #include "opendbc/safety/modes/subaru_preglobal.h"
 #include "opendbc/safety/modes/mazda.h"
@@ -357,6 +358,7 @@ static const safety_hook_config safety_hook_registry[] = {
   {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
 #ifdef ALLOW_DEBUG
   {SAFETY_MG, &mg_hooks},
+  {SAFETY_TESLA_PREAP, &tesla_preap_hooks},
   {SAFETY_CHRYSLER_CUSW, &chrysler_cusw_hooks},
   {SAFETY_PSA, &psa_hooks},
   {SAFETY_BYD, &byd_hooks},
